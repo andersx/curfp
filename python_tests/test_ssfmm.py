@@ -150,6 +150,41 @@ def test_ssfmm_zero_alpha(transr, uplo, side, n):
     )
 
 
+@pytest.mark.parametrize("n,nrhs", [(1, 1), (1, 5), (6, 1), (7, 7), (8, 3), (33, 50), (64, 8)])
+@pytest.mark.parametrize("side", SIDE_VALS)
+@pytest.mark.parametrize("uplo", UPLO_VALS)
+@pytest.mark.parametrize("transr", TRANSR_VALS)
+def test_ssfmm_high_level(transr, uplo, side, n, nrhs):
+    """The high-level function takes ordinary row-major tensors: A @ B or B @ A."""
+    gen = torch.Generator("cuda").manual_seed(n * 100 + nrhs)
+    kw = dict(dtype=torch.float32, device="cuda", generator=gen)
+    A = torch.randn(n, n, **kw)
+    A = (A + A.T) / 2
+    shape = (n, nrhs) if side == "L" else (nrhs, n)
+    B, C = torch.randn(*shape, **kw), torch.randn(*shape, **kw)
+    AB = A @ B if side == "L" else B @ A
+    arf = curfp.strttf(A, transr=transr, uplo=uplo)
+    opts = dict(transr=transr, uplo=uplo, side=side)
+    tol = dict(rtol=1e-05, atol=1e-05 * n)
+
+    torch.testing.assert_close(curfp.ssfmm(arf, B, **opts), AB, **tol)
+    want = 0.7 * AB - 2.0 * C
+    out = curfp.ssfmm(arf, B, C, alpha=0.7, beta=-2.0, **opts)
+    assert out is C
+    torch.testing.assert_close(C, want, **tol)
+
+
+def test_ssfmm_high_level_rejects_bad_input():
+    arf = torch.zeros(6 * 7 // 2, dtype=torch.float32, device="cuda")
+    B = torch.zeros(6, 4, dtype=torch.float32, device="cuda")
+    with pytest.raises(ValueError):
+        curfp.ssfmm(arf, B, side="R")
+    with pytest.raises(ValueError):
+        curfp.ssfmm(arf, B, side="X")
+    with pytest.raises(ValueError):
+        curfp.ssfmm(arf, torch.zeros(4, 6, dtype=torch.float32, device="cuda").T)
+
+
 if __name__ == "__main__":
     for n in [1, 2, 3, 4, 5, 6, 7, 8, 15, 16]:
         for transr in ["N", "T"]:

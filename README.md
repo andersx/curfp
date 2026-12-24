@@ -370,8 +370,18 @@ Pass `None` to revert to the default stream.
 
 ### `ssfmm` — symmetric matrix-matrix multiply
 
-`ssfmm` is only available through the raw API because the row-major/column-major
-convention requires explicit leading-dimension control.
+```python
+C = curfp.ssfmm(arf, B, C=None, *, alpha=1.0, beta=0.0, transr='T', uplo='U', side='L', n_A=None)
+```
+
+`B` and `C` are ordinary (row-major, contiguous) PyTorch tensors:
+- `side='L'`: `C := alpha * A @ B + beta * C`  — B and C are (n_A, nrhs)
+- `side='R'`: `C := alpha * B @ A + beta * C`  — B and C are (nrhs, n_A)
+
+`C` is updated in place and returned; it is created if not given. `dsfmm` is the
+float64 version.
+
+The raw API uses cuBLAS's column-major convention, with explicit leading dimensions:
 
 ```python
 curfp.ssfmm_raw(handle, transr, uplo, side, m, n, alpha, arf, B, ldb, beta, C, ldc)

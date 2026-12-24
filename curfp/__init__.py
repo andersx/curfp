@@ -1217,12 +1217,12 @@ def ssfmm(
     side='L':  C := alpha * A * B + beta * C   (A is m×m)
     side='R':  C := alpha * B * A + beta * C   (A is n×n)
 
-    B and C are dense m×n column-major float32 matrices.
+    B and C are ordinary (row-major, contiguous) m×n float32 PyTorch tensors.
 
     Args:
         arf:    1-D float32 CUDA tensor, RFP-packed symmetric matrix A.
-        B:      2-D float32 CUDA tensor (m×n), column-major (F-contiguous).
-        C:      2-D float32 CUDA tensor (m×n), column-major (F-contiguous).
+        B:      2-D float32 CUDA tensor (m×n), row-major (contiguous).
+        C:      2-D float32 CUDA tensor (m×n), row-major (contiguous).
                 Created as zeros if not provided.
         alpha:  Scalar multiplier (default 1.0).
         beta:   Scalar for C (default 0.0).
@@ -1236,12 +1236,6 @@ def ssfmm(
     """
     _validate(arf, "arf")
     _validate(B, "B")
-    if (
-        not B.is_contiguous(memory_format=torch.contiguous_format)
-        and not B.t().is_contiguous()
-    ):
-        # Accept both C-contiguous (transposed view) and F-contiguous
-        pass
     if B.ndim != 2:
         raise ValueError(f"B must be a 2-D tensor, got shape {B.shape}")
 
@@ -1250,6 +1244,7 @@ def ssfmm(
     if n_A is None:
         n_A = _n_from_rfp(arf.numel())
 
+    _side(side)  # validates
     side_upper = side.upper()
     if side_upper == "L" and n_A != m:
         raise ValueError(f"side='L': A is {n_A}×{n_A} but B has {m} rows")
@@ -1262,40 +1257,22 @@ def ssfmm(
     if C.shape != (m, n):
         raise ValueError(f"C must be {m}×{n}, got {C.shape}")
 
-    # cuBLAS ssymm expects column-major (Fortran order).
-    # If B/C are C-contiguous (row-major), treat them as (n×m) column-major
-    # and swap m/n dimensions — but that changes the semantics.
-    # Simplest correct approach: require F-contiguous or clone.
-    if not B.is_contiguous(memory_format=torch.contiguous_format):
-        B_cm = B
-        ldb = m
-    else:
-        # C-contiguous m×n → treat underlying storage as column-major with ldb=m
-        # This is only correct if B is truly F-contiguous or m==1.
-        B_cm = B
-        ldb = m
-
-    if not C.is_contiguous(memory_format=torch.contiguous_format):
-        C_cm = C
-        ldc = m
-    else:
-        C_cm = C
-        ldc = m
-
+    # A row-major m×n tensor is its transpose in column-major order: A @ B <-> B^T @ A,
+    # so swap the side and the dimensions.
     _ssfmm_C(
         _get_handle(),
         _op(transr),
         _fill(uplo),
-        _side(side),
-        m,
+        SIDE_RIGHT if side_upper == "L" else SIDE_LEFT,
         n,
+        m,
         float(alpha),
         arf.data_ptr(),
-        B_cm.data_ptr(),
-        ldb,
+        B.data_ptr(),
+        max(n, 1),
         float(beta),
-        C_cm.data_ptr(),
-        ldc,
+        C.data_ptr(),
+        max(n, 1),
     )
     return C
 
@@ -2009,7 +1986,10 @@ def dsfmm(
     side: str = "L",
     n_A: int = None,
 ) -> torch.Tensor:
-    """Double-precision symmetric matrix-matrix multiply using RFP format matrix A."""
+    """Double-precision symmetric matrix-matrix multiply using RFP format matrix A.
+
+    B and C are ordinary (row-major, contiguous) m×n float64 PyTorch tensors; see ``ssfmm``.
+    """
     _validate64(arf, "arf")
     _validate64(B, "B")
     if B.ndim != 2:
@@ -2017,6 +1997,7 @@ def dsfmm(
     m, n = B.shape[0], B.shape[1]
     if n_A is None:
         n_A = _n_from_rfp(arf.numel())
+    _side(side)  # validates
     side_upper = side.upper()
     if side_upper == "L" and n_A != m:
         raise ValueError(f"side='L': A is {n_A}×{n_A} but B has {m} rows")
@@ -2027,22 +2008,22 @@ def dsfmm(
     _validate64(C, "C")
     if C.shape != (m, n):
         raise ValueError(f"C must be {m}×{n}, got {C.shape}")
-    ldb = m
-    ldc = m
+    # A row-major m×n tensor is its transpose in column-major order: A @ B <-> B^T @ A,
+    # so swap the side and the dimensions.
     _dsfmm_C(
         _get_handle(),
         _op(transr),
         _fill(uplo),
-        _side(side),
-        m,
+        SIDE_RIGHT if side_upper == "L" else SIDE_LEFT,
         n,
+        m,
         float(alpha),
         arf.data_ptr(),
         B.data_ptr(),
-        ldb,
+        max(n, 1),
         float(beta),
         C.data_ptr(),
-        ldc,
+        max(n, 1),
     )
     return C
 
