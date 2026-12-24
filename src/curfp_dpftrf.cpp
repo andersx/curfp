@@ -59,7 +59,7 @@ curfpStatus_t curfpDpftrf(
     double *work    = NULL;
     int    *devInfo = NULL;
     CURFP_CHECK_CUDA(cudaMallocAsync((void **)&work,    (size_t)lwork * sizeof(double), stream));
-    CURFP_CHECK_CUDA(cudaMallocAsync((void **)&devInfo, sizeof(int),                    stream));
+    CURFP_CHECK_CUDA(cudaMallocAsync((void **)&devInfo, 2 * sizeof(int),                    stream));
 
     curfpStatus_t st    = CURFP_STATUS_SUCCESS;
     int           h_info = 0;
@@ -83,8 +83,8 @@ curfpStatus_t curfpDpftrf(
     CHK_CU(cudaMemsetAsync(devInfo, 0, sizeof(int), stream));
     CHK_CS(cusolverDnDpotrf(cs, p.fill11, p.dim11,
                              A + p.off11, p.lda11, work, lwork, devInfo));
-    CHK_CU(cudaMemcpyAsync(&h_info, devInfo, sizeof(int), cudaMemcpyDeviceToHost, stream));
-    CHK_CU(cudaStreamSynchronize(stream));
+    st = curfp_potrf_info(p.dim11, A + p.off11, p.lda11, devInfo, &h_info, stream);
+    if (st != CURFP_STATUS_SUCCESS) goto cleanup;
     if (h_info != 0) { *info = h_info; goto cleanup; }
 
     CHK_CB(cublasDtrsm(cb,
@@ -102,8 +102,8 @@ curfpStatus_t curfpDpftrf(
     CHK_CU(cudaMemsetAsync(devInfo, 0, sizeof(int), stream));
     CHK_CS(cusolverDnDpotrf(cs, p.fill22, p.dim22,
                              A + p.off22, p.lda22, work, lwork, devInfo));
-    CHK_CU(cudaMemcpyAsync(&h_info, devInfo, sizeof(int), cudaMemcpyDeviceToHost, stream));
-    CHK_CU(cudaStreamSynchronize(stream));
+    st = curfp_potrf_info(p.dim22, A + p.off22, p.lda22, devInfo, &h_info, stream);
+    if (st != CURFP_STATUS_SUCCESS) goto cleanup;
     if (h_info != 0) { *info = h_info + p.info22_offset; goto cleanup; }
 
 #undef CHK_CS

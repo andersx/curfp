@@ -317,6 +317,18 @@ extern "C" curfpStatus_t curfpDpftrfOz(curfpHandle_t handle, curfpOperation_t tr
         if (z.info_slot) OZ_CU(cudaMemcpy(h.data(), z.dinfo, sizeof(int) * z.info_slot, cudaMemcpyDeviceToHost));
         for (int i = 0; i < z.info_slot; ++i)
             if (h[i] != 0) { *info = z.panel_p0[i] + h[i]; break; }
+        // cuSOLVER can report a failure late or not at all: check the diagonal of the factor as well
+        const View  D[2]  = {z.L.r11, z.L.r22};
+        const int   at[2] = {0, z.L.n1};
+        for (int g = 0; g < 2; ++g) {
+            int first = 0;
+            if (D[g].c == 0) continue;
+            OZ_CU(cudaMemsetAsync(z.dinfo, 0, sizeof(int), z.s));
+            curfpStatus_t e = curfp_potrf_info(D[g].c, D[g].p, D[g].ld, z.dinfo, &first, z.s);
+            if (e != CURFP_STATUS_SUCCESS) throw OzError{e};
+            if (first > 0 && (*info == 0 || at[g] + first < *info)) *info = at[g] + first;
+            if (first > 0) break;
+        }
     };
     return oz_run<Oz>(handle, oo, n, setup, work, done);
 }

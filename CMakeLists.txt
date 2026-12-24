@@ -32,6 +32,7 @@ add_library(curfp SHARED
     src/curfp_ssfr2k.cpp
     src/curfp_ssfmm.cpp
     src/curfp_spftrf.cpp
+    src/curfp_potrf_info.cu
     src/curfp_spftrs.cpp
     src/curfp_spftri.cu
     src/curfp_ssfmv.cpp

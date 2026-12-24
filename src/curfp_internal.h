@@ -18,6 +18,12 @@ struct curfpContext {
 /* Frees the curfpD*Oz per-handle cache (defined in curfp_oz_engine.cu). */
 void curfp_oz_cache_free(void *cache);
 
+/* Result of a POTRF of the c x c block D (curfp_potrf_info.cu). dev: two ints on the device, of which
+ * dev[0] holds the info value cuSOLVER returned. *info: 0, or the 1-based position of the first failed
+ * pivot, also where cuSOLVER misreports it. Synchronizes the stream. */
+curfpStatus_t curfp_potrf_info(int c, const float *D, long ld, int *dev, int *info, cudaStream_t stream);
+curfpStatus_t curfp_potrf_info(int c, const double *D, long ld, int *dev, int *info, cudaStream_t stream);
+
 /* ---------------------------------------------------------------------------
  * Enum converters
  * ---------------------------------------------------------------------------*/
