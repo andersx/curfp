@@ -168,7 +168,7 @@ struct Oz : OzCore {
         if (k > 0) diag_update(L.block(p0, p0, pb, pb), kseg(p0, pb, j0, p0), CURFP_OZ_T_DIAG_INNER);
         potrf(L.block(p0, p0, pb, pb), p0);
         if (p1 >= L.n) return;
-        long ldB = o.inner_nb;
+        long ldB = std::min(o.inner_nb, L.n);  // as allocated
         make_inverse_to(L.block(p0, p0, pb, pb), fuse_B + (long)k * ldB, ldB);  // W at columns [k, k+pb)
         View W{fuse_B + (long)k * ldB, ldB, pb, pb, false};
         if (k > 0) {  // Z = -W * L_P,prev  ->  columns [0, k)
