@@ -40,6 +40,11 @@ public:
         check_status(curfpSetStream(h_, reinterpret_cast<cudaStream_t>(ptr)));
     }
 
+    void set_oz_mantissa_bits(int bits) { check_status(curfpOzSetMantissaBits(h_, bits)); }
+    int  get_oz_mantissa_bits() { int b = 0; check_status(curfpOzGetMantissaBits(h_, &b)); return b; }
+    void release_oz_cache() { check_status(curfpOzReleaseCache(h_)); }
+    int  cublas_version() { int v = 0; check_status(curfpGetCublasVersion(h_, &v)); return v; }
+
     curfpHandle_t get() const { return h_; }
 };
 
@@ -669,6 +674,70 @@ void dsfmm(Handle  &handle,
 /* =========================================================================
  * Module
  * =========================================================================*/
+/* =========================================================================
+ * FP64-emulated (Ozaki) routines. Trailing arguments of each: mantissa_bits (-1 = handle setting,
+ * 0 = automatic, > 0 fixed), workspace_bytes, mem_budget_bytes (0 = automatic).
+ * =========================================================================*/
+static curfpOzOpts_t oz_opts(int bits, size_t ws, size_t budget, int min_rhs = -1)
+{
+    curfpOzOpts_t o;
+    curfpOzOptsDefault(&o);
+    o.mantissa_bits    = bits;
+    o.workspace_bytes  = ws;
+    o.mem_budget_bytes = budget;
+    o.min_rhs          = min_rhs;
+    return o;
+}
+static void check_oz(curfpStatus_t s, const char *name)
+{
+    if (s == CURFP_STATUS_ALLOC_FAILED)
+        throw std::runtime_error(std::string(name) + ": not enough free GPU memory for the emulation workspace");
+    if (s != CURFP_STATUS_SUCCESS)
+        throw std::runtime_error(std::string(name) + ": curfp error: status=" + std::to_string((int)s));
+}
+static double *dptr(int64_t p) { return reinterpret_cast<double *>(p); }
+
+void dsfrk_oz(Handle &handle, int transr, int uplo, int trans, int n, int k, double alpha, int64_t A_ptr, int lda,
+              double beta, int64_t C_ptr, int bits, size_t ws, size_t budget)
+{
+    curfpOzOpts_t o = oz_opts(bits, ws, budget);
+    check_oz(curfpDsfrkOz(handle.get(), (curfpOperation_t)transr, (curfpFillMode_t)uplo, (curfpOperation_t)trans, n, k,
+                          &alpha, dptr(A_ptr), lda, &beta, dptr(C_ptr), &o), "dsfrk_oz");
+}
+void dsfr2k_oz(Handle &handle, int transr, int uplo, int trans, int n, int k, double alpha, int64_t A_ptr, int lda,
+               int64_t B_ptr, int ldb, double beta, int64_t C_ptr, int bits, size_t ws, size_t budget)
+{
+    curfpOzOpts_t o = oz_opts(bits, ws, budget);
+    check_oz(curfpDsfr2kOz(handle.get(), (curfpOperation_t)transr, (curfpFillMode_t)uplo, (curfpOperation_t)trans, n, k,
+                           &alpha, dptr(A_ptr), lda, dptr(B_ptr), ldb, &beta, dptr(C_ptr), &o), "dsfr2k_oz");
+}
+void dsfmm_oz(Handle &handle, int transr, int uplo, int side, int m, int n, double alpha, int64_t arf_ptr, int64_t B_ptr,
+              int ldb, double beta, int64_t C_ptr, int ldc, int min_rhs, int bits, size_t ws, size_t budget)
+{
+    curfpOzOpts_t o = oz_opts(bits, ws, budget, min_rhs);
+    check_oz(curfpDsfmmOz(handle.get(), (curfpOperation_t)transr, (curfpFillMode_t)uplo, (curfpSideMode_t)side, m, n,
+                          &alpha, dptr(arf_ptr), dptr(B_ptr), ldb, &beta, dptr(C_ptr), ldc, &o), "dsfmm_oz");
+}
+int dpftrf_oz(Handle &handle, int transr, int uplo, int n, int64_t A_ptr, int bits, size_t ws, size_t budget)
+{
+    curfpOzOpts_t o = oz_opts(bits, ws, budget);
+    int info = 0;
+    check_oz(curfpDpftrfOz(handle.get(), (curfpOperation_t)transr, (curfpFillMode_t)uplo, n, dptr(A_ptr), &info, &o), "dpftrf_oz");
+    return info;
+}
+void dpftrs_oz(Handle &handle, int transr, int uplo, int n, int nrhs, int64_t A_ptr, int64_t B_ptr, int ldb, int min_rhs,
+               int bits, size_t ws, size_t budget)
+{
+    curfpOzOpts_t o = oz_opts(bits, ws, budget, min_rhs);
+    check_oz(curfpDpftrsOz(handle.get(), (curfpOperation_t)transr, (curfpFillMode_t)uplo, n, nrhs, dptr(A_ptr), dptr(B_ptr),
+                           ldb, &o), "dpftrs_oz");
+}
+void dpftri_oz(Handle &handle, int transr, int uplo, int n, int64_t A_ptr, int bits, size_t ws, size_t budget)
+{
+    curfpOzOpts_t o = oz_opts(bits, ws, budget);
+    check_oz(curfpDpftriOz(handle.get(), (curfpOperation_t)transr, (curfpFillMode_t)uplo, n, dptr(A_ptr), &o), "dpftri_oz");
+}
+
 PYBIND11_MODULE(_curfp_C, m)
 {
     m.doc() = "curfp: CUDA RFP format matrix operations";
@@ -679,7 +748,14 @@ PYBIND11_MODULE(_curfp_C, m)
         .def("__exit__",  &Handle::exit)
         .def("set_stream_ptr", &Handle::set_stream_ptr,
              py::arg("ptr"),
-             "Set CUDA stream from raw integer (stream.cuda_stream).");
+             "Set CUDA stream from raw integer (stream.cuda_stream).")
+        .def("set_oz_mantissa_bits", &Handle::set_oz_mantissa_bits, py::arg("bits"),
+             "Default precision of the *_oz routines: 0 = automatic, > 0 = fixed mantissa bits.")
+        .def("get_oz_mantissa_bits", &Handle::get_oz_mantissa_bits)
+        .def("release_oz_cache", &Handle::release_oz_cache,
+             "Free the workspace and scratch memory kept by the *_oz routines.")
+        .def("cublas_version", &Handle::cublas_version,
+             "Version of the loaded cuBLAS library, e.g. 131000 for 13.10.0.");
 
     m.def("ssfrk",  &ssfrk,
           py::arg("handle"),
@@ -865,6 +941,32 @@ PYBIND11_MODULE(_curfp_C, m)
           py::arg("alpha"),  py::arg("arf_ptr"),
           py::arg("B_ptr"),  py::arg("ldb"),
           py::arg("beta"),   py::arg("C_ptr"), py::arg("ldc"));
+
+    /* FP64-emulated (Ozaki) routines */
+    m.def("dsfrk_oz", &dsfrk_oz,
+          py::arg("handle"), py::arg("transr"), py::arg("uplo"), py::arg("trans"), py::arg("n"), py::arg("k"),
+          py::arg("alpha"), py::arg("A_ptr"), py::arg("lda"), py::arg("beta"), py::arg("C_ptr"),
+          py::arg("mantissa_bits"), py::arg("workspace_bytes"), py::arg("mem_budget_bytes"));
+    m.def("dsfr2k_oz", &dsfr2k_oz,
+          py::arg("handle"), py::arg("transr"), py::arg("uplo"), py::arg("trans"), py::arg("n"), py::arg("k"),
+          py::arg("alpha"), py::arg("A_ptr"), py::arg("lda"), py::arg("B_ptr"), py::arg("ldb"),
+          py::arg("beta"), py::arg("C_ptr"), py::arg("mantissa_bits"), py::arg("workspace_bytes"),
+          py::arg("mem_budget_bytes"));
+    m.def("dsfmm_oz", &dsfmm_oz,
+          py::arg("handle"), py::arg("transr"), py::arg("uplo"), py::arg("side"), py::arg("m"), py::arg("n"),
+          py::arg("alpha"), py::arg("arf_ptr"), py::arg("B_ptr"), py::arg("ldb"), py::arg("beta"),
+          py::arg("C_ptr"), py::arg("ldc"), py::arg("min_rhs"), py::arg("mantissa_bits"),
+          py::arg("workspace_bytes"), py::arg("mem_budget_bytes"));
+    m.def("dpftrf_oz", &dpftrf_oz,
+          py::arg("handle"), py::arg("transr"), py::arg("uplo"), py::arg("n"), py::arg("A_ptr"),
+          py::arg("mantissa_bits"), py::arg("workspace_bytes"), py::arg("mem_budget_bytes"));
+    m.def("dpftrs_oz", &dpftrs_oz,
+          py::arg("handle"), py::arg("transr"), py::arg("uplo"), py::arg("n"), py::arg("nrhs"),
+          py::arg("A_ptr"), py::arg("B_ptr"), py::arg("ldb"), py::arg("min_rhs"), py::arg("mantissa_bits"),
+          py::arg("workspace_bytes"), py::arg("mem_budget_bytes"));
+    m.def("dpftri_oz", &dpftri_oz,
+          py::arg("handle"), py::arg("transr"), py::arg("uplo"), py::arg("n"), py::arg("A_ptr"),
+          py::arg("mantissa_bits"), py::arg("workspace_bytes"), py::arg("mem_budget_bytes"));
 
     m.attr("OP_N")        = static_cast<int>(CURFP_OP_N);
     m.attr("OP_T")        = static_cast<int>(CURFP_OP_T);

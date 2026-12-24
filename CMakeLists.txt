@@ -6,11 +6,18 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 14)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-# sm_60 is the minimum that supports native double-precision atomicAdd.
-# Override only if the caller has not already set CMAKE_CUDA_ARCHITECTURES.
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES 60)
+# sm_60 is the minimum that supports native double-precision atomicAdd; CUDA 13 dropped
+# everything before sm_75. Applied only if the caller has not chosen an architecture
+# (project() itself fills in the compiler's default, so test the cache and the environment).
+if(NOT DEFINED CACHE{CMAKE_CUDA_ARCHITECTURES} OR CURFP_DEFAULT_CUDA_ARCH)
+    set(CURFP_DEFAULT_CUDA_ARCH ON CACHE INTERNAL "")
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13)
+        set(CMAKE_CUDA_ARCHITECTURES 75)
+    else()
+        set(CMAKE_CUDA_ARCHITECTURES 60)
+    endif()
 endif()
+message(STATUS "curfp: CUDA architectures ${CMAKE_CUDA_ARCHITECTURES}")
 
 find_package(CUDAToolkit REQUIRED)
 
@@ -39,6 +46,11 @@ add_library(curfp SHARED
     src/curfp_dsfr2k.cpp
     src/curfp_dsfmm.cpp
     src/curfp_dpftrf.cpp
+    src/curfp_dpftrf_oz.cu
+    src/curfp_oz_engine.cu
+    src/curfp_dsfrk_oz.cpp
+    src/curfp_dsfmm_oz.cpp
+    src/curfp_dpftrs_oz.cpp
     src/curfp_dpftrs.cpp
     src/curfp_dpftri.cu
     src/curfp_dsfmv.cpp
@@ -58,7 +70,7 @@ target_include_directories(curfp
 
 target_link_libraries(curfp
     PUBLIC  CUDA::cudart
-    PRIVATE CUDA::cublas CUDA::cusolver
+    PRIVATE CUDA::cublas CUDA::cublasLt CUDA::cusolver
 )
 
 # ---------------------------------------------------------------------------

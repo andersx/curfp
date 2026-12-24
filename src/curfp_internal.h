@@ -11,7 +11,12 @@
 struct curfpContext {
     cublasHandle_t     cublas;
     cusolverDnHandle_t cusolver;
+    void              *oz_cache;    /* curfpD*Oz state kept between calls (NULL until first use) */
+    int                oz_mantissa_bits;  /* default precision of the curfpD*Oz routines, 0 = automatic */
 };
+
+/* Frees the curfpD*Oz per-handle cache (defined in curfp_oz_engine.cu). */
+void curfp_oz_cache_free(void *cache);
 
 /* ---------------------------------------------------------------------------
  * Enum converters

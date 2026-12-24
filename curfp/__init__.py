@@ -37,6 +37,14 @@ Stream control::
     curfp.ssfrk(A, C)
     ...
     curfp.set_stream(None)   # revert to default stream
+
+Fast double precision on consumer GPUs (needs CUDA 13.4 or later)::
+
+    curfp.dsfrk_oz(A, C)                     # same as dsfrk, with FP64-emulated GEMMs
+    curfp.add_to_diagonal(C, 1.0)
+    curfp.dpftrf_oz(C)
+    curfp.dpftrs_oz(C, B, mantissa_bits=55)  # fixed precision: faster, well-scaled data only
+    curfp.set_oz_mantissa_bits(55)           # ... or for every following *_oz call
 """
 
 from ._curfp_C import (
@@ -77,6 +85,13 @@ from ._curfp_C import (
     dsfr2 as _dsfr2_C,
     dsfr2k as _dsfr2k_C,
     dsfmm as _dsfmm_C,
+    # FP64-emulated (Ozaki) bindings
+    dsfrk_oz as _dsfrk_oz_C,
+    dsfr2k_oz as _dsfr2k_oz_C,
+    dsfmm_oz as _dsfmm_oz_C,
+    dpftrf_oz as _dpftrf_oz_C,
+    dpftrs_oz as _dpftrs_oz_C,
+    dpftri_oz as _dpftri_oz_C,
 )
 
 import math
@@ -2065,6 +2080,347 @@ def dsfmm_raw(
 
 
 # ---------------------------------------------------------------------------
+# FP64-emulated (Ozaki) routines — dsfrk_oz, dsfr2k_oz, dsfmm_oz, dpftrf_oz,
+# dpftrs_oz, dpftri_oz. Results match the routine without the suffix; the
+# work is done by large emulated FP64 matrix products, which are many times faster
+# than native FP64 on consumer GPUs.
+#
+# Common keyword arguments:
+#   mantissa_bits     None: the value from set_oz_mantissa_bits (automatic unless
+#                     changed); 0: automatic; > 0: fixed number of mantissa bits.
+#                     Automatic adapts to the data. Fixed (e.g. 55 or 63) is faster but
+#                     loses accuracy when values span many orders of magnitude.
+#   workspace_bytes   emulation workspace; 0: automatic (1-2 GiB)
+#   mem_budget_bytes  target for all temporary GPU memory; 0: no target
+#
+# The workspace is kept between calls; release_oz_cache() frees it.
+# ---------------------------------------------------------------------------
+_OZ_MIN_CUBLAS = 130700
+
+
+def cublas_version() -> tuple:
+    """Version of the cuBLAS library in use, e.g. ``(13, 10, 0)``."""
+    v = _get_handle().cublas_version()
+    return (v // 10000, v // 100 % 100, v % 100)
+
+
+def oz_available() -> bool:
+    """True if the loaded cuBLAS supports the Ozaki-II emulation the ``*_oz`` routines need."""
+    return _get_handle().cublas_version() >= _OZ_MIN_CUBLAS
+
+
+def _oz_check_version(v: int) -> None:
+    if v < _OZ_MIN_CUBLAS:
+        raise RuntimeError(
+            f"the *_oz routines need cuBLAS 13.7 or later (CUDA 13.4), but cuBLAS "
+            f"{v // 10000}.{v // 100 % 100} is loaded. PyTorch loads the cuBLAS it was "
+            f"installed with (this PyTorch: CUDA {torch.version.cuda}); install a build for "
+            f"CUDA 13.4 or later, e.g. "
+            f"pip install torch --index-url https://download.pytorch.org/whl/cu135"
+        )
+
+
+def _oz_args(handle, mantissa_bits, workspace_bytes, mem_budget_bytes) -> tuple:
+    """Check the library version, make room for the workspace, and return the option arguments."""
+    _oz_check_version(handle.cublas_version())
+    if mantissa_bits is not None and mantissa_bits < 0:
+        raise ValueError(f"mantissa_bits must be None or >= 0, got {mantissa_bits}")
+    # PyTorch keeps freed tensors cached, which the library sees as used memory
+    want = max(int(workspace_bytes), int(mem_budget_bytes), 2 << 30) + (1 << 30)
+    if torch.cuda.mem_get_info()[0] < want:
+        if torch.cuda.memory_reserved() > torch.cuda.memory_allocated():
+            torch.cuda.empty_cache()
+    bits = -1 if mantissa_bits is None else int(mantissa_bits)
+    return bits, int(workspace_bytes), int(mem_budget_bytes)
+
+
+def set_oz_mantissa_bits(bits: int = 0) -> None:
+    """Default precision of the ``*_oz`` routines on the current device: 0 = automatic,
+    > 0 = fixed number of mantissa bits. A call's ``mantissa_bits`` argument overrides it."""
+    if bits < 0:
+        raise ValueError(f"bits must be >= 0, got {bits}")
+    _get_handle().set_oz_mantissa_bits(int(bits))
+
+
+def get_oz_mantissa_bits() -> int:
+    """The value set with :func:`set_oz_mantissa_bits` (0 = automatic)."""
+    return _get_handle().get_oz_mantissa_bits()
+
+
+def release_oz_cache() -> None:
+    """Free the GPU memory the ``*_oz`` routines keep between calls on the current device."""
+    _get_handle().release_oz_cache()
+
+
+def dsfrk_oz(
+    A: torch.Tensor,
+    C: torch.Tensor,
+    *,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    transr: str = "T",
+    uplo: str = "U",
+    trans: str = "T",
+    n: int = None,
+    k: int = None,
+    lda: int = None,
+    mantissa_bits: int = None,
+    workspace_bytes: int = 0,
+    mem_budget_bytes: int = 0,
+) -> None:
+    """Symmetric rank-k update into RFP storage with emulated FP64; see :func:`dsfrk`."""
+    if n is None:
+        n = _n_from_rfp(C.numel())
+    rows = A.shape[1] if trans.upper() == "T" else A.shape[0]
+    dsfrk_oz_raw(
+        _get_handle(), _op(transr), _fill(uplo), _op(trans), n,
+        rows if k is None else k, alpha, A, rows if lda is None else lda, beta, C,
+        mantissa_bits=mantissa_bits, workspace_bytes=workspace_bytes,
+        mem_budget_bytes=mem_budget_bytes,
+    )
+
+
+def dsfrk_oz_raw(
+    handle: Handle, transr: int, uplo: int, trans: int, n: int, k: int, alpha: float,
+    A: torch.Tensor, lda: int, beta: float, C: torch.Tensor,
+    *, mantissa_bits: int = None, workspace_bytes: int = 0, mem_budget_bytes: int = 0,
+) -> None:
+    """Low-level dsfrk_oz."""
+    _validate64(A, "A")
+    _validate64(C, "C")
+    _dsfrk_oz_C(
+        handle, transr, uplo, trans, n, k, float(alpha), A.data_ptr(), lda, float(beta),
+        C.data_ptr(), *_oz_args(handle, mantissa_bits, workspace_bytes, mem_budget_bytes),
+    )
+
+
+def dsfr2k_oz(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    *,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    transr: str = "T",
+    uplo: str = "U",
+    trans: str = "T",
+    n: int = None,
+    k: int = None,
+    lda: int = None,
+    ldb: int = None,
+    mantissa_bits: int = None,
+    workspace_bytes: int = 0,
+    mem_budget_bytes: int = 0,
+) -> None:
+    """Symmetric rank-2k update in RFP storage with emulated FP64; see :func:`dsfr2k`."""
+    if n is None:
+        n = _n_from_rfp(C.numel())
+    dim = 1 if trans.upper() == "T" else 0
+    dsfr2k_oz_raw(
+        _get_handle(), _op(transr), _fill(uplo), _op(trans), n,
+        A.shape[dim] if k is None else k, alpha, A, A.shape[dim] if lda is None else lda,
+        B, B.shape[dim] if ldb is None else ldb, beta, C,
+        mantissa_bits=mantissa_bits, workspace_bytes=workspace_bytes,
+        mem_budget_bytes=mem_budget_bytes,
+    )
+
+
+def dsfr2k_oz_raw(
+    handle: Handle, transr: int, uplo: int, trans: int, n: int, k: int, alpha: float,
+    A: torch.Tensor, lda: int, B: torch.Tensor, ldb: int, beta: float, C: torch.Tensor,
+    *, mantissa_bits: int = None, workspace_bytes: int = 0, mem_budget_bytes: int = 0,
+) -> None:
+    """Low-level dsfr2k_oz."""
+    _validate64(A, "A")
+    _validate64(B, "B")
+    _validate64(C, "C")
+    _dsfr2k_oz_C(
+        handle, transr, uplo, trans, n, k, float(alpha), A.data_ptr(), lda, B.data_ptr(), ldb,
+        float(beta), C.data_ptr(),
+        *_oz_args(handle, mantissa_bits, workspace_bytes, mem_budget_bytes),
+    )
+
+
+def dsfmm_oz(
+    arf: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor = None,
+    *,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    transr: str = "T",
+    uplo: str = "U",
+    side: str = "L",
+    min_rhs: int = None,
+    mantissa_bits: int = None,
+    workspace_bytes: int = 0,
+    mem_budget_bytes: int = 0,
+) -> torch.Tensor:
+    """Symmetric matrix-matrix multiply with emulated FP64.
+
+    ``C = alpha * A @ B + beta * C`` (``side='L'``) or ``alpha * B @ A + beta * C``
+    (``side='R'``), where ``arf`` is the RFP-packed symmetric matrix A, and B and C are ordinary
+    (row-major, contiguous) m×n PyTorch tensors. Returns C, which is created if not given.
+    With fewer than ``min_rhs`` right-hand sides (None: measured default, 0: never) the native
+    routine is used.
+    """
+    _validate64(B, "B")
+    if B.ndim != 2:
+        raise ValueError(f"B must be a 2-D tensor, got shape {tuple(B.shape)}")
+    m, n = B.shape
+    n_A = _n_from_rfp(arf.numel())
+    left = _side(side) == SIDE_LEFT
+    if n_A != (m if left else n):
+        raise ValueError(f"side={side!r}: A is {n_A}×{n_A} but B is {m}×{n}")
+    if C is None:
+        C = torch.zeros(m, n, dtype=torch.float64, device=arf.device)
+    if tuple(C.shape) != (m, n):
+        raise ValueError(f"C must be {m}×{n}, got {tuple(C.shape)}")
+    # A row-major m×n tensor is its transpose in column-major order: A @ B <-> B^T @ A
+    dsfmm_oz_raw(
+        _get_handle(), _op(transr), _fill(uplo), SIDE_RIGHT if left else SIDE_LEFT, n, m,
+        alpha, arf, B, max(n, 1), beta, C, max(n, 1), min_rhs=min_rhs,
+        mantissa_bits=mantissa_bits, workspace_bytes=workspace_bytes,
+        mem_budget_bytes=mem_budget_bytes,
+    )
+    return C
+
+
+def dsfmm_oz_raw(
+    handle: Handle, transr: int, uplo: int, side: int, m: int, n: int, alpha: float,
+    arf: torch.Tensor, B: torch.Tensor, ldb: int, beta: float, C: torch.Tensor, ldc: int,
+    *, min_rhs: int = None, mantissa_bits: int = None, workspace_bytes: int = 0,
+    mem_budget_bytes: int = 0,
+) -> None:
+    """Low-level dsfmm_oz (B and C column-major, like dsfmm_raw)."""
+    _validate64(arf, "arf")
+    _validate64(B, "B")
+    _validate64(C, "C")
+    _dsfmm_oz_C(
+        handle, transr, uplo, side, m, n, float(alpha), arf.data_ptr(), B.data_ptr(), ldb,
+        float(beta), C.data_ptr(), ldc, -1 if min_rhs is None else int(min_rhs),
+        *_oz_args(handle, mantissa_bits, workspace_bytes, mem_budget_bytes),
+    )
+
+
+def dpftrf_oz(
+    C: torch.Tensor,
+    *,
+    n: int = None,
+    transr: str = "T",
+    uplo: str = "U",
+    check: bool = True,
+    mantissa_bits: int = None,
+    workspace_bytes: int = 0,
+    mem_budget_bytes: int = 0,
+) -> int:
+    """In-place Cholesky factorization in RFP storage with emulated FP64; see :func:`dpftrf`."""
+    if n is None:
+        n = _n_from_rfp(C.numel())
+    info = dpftrf_oz_raw(
+        _get_handle(), _op(transr), _fill(uplo), n, C, mantissa_bits=mantissa_bits,
+        workspace_bytes=workspace_bytes, mem_budget_bytes=mem_budget_bytes,
+    )
+    if check and info != 0:
+        raise torch.linalg.LinAlgError(
+            f"dpftrf_oz: matrix is not positive definite "
+            f"(leading minor of order {info} is not positive definite)"
+        )
+    return info
+
+
+def dpftrf_oz_raw(
+    handle: Handle, transr: int, uplo: int, n: int, A: torch.Tensor,
+    *, mantissa_bits: int = None, workspace_bytes: int = 0, mem_budget_bytes: int = 0,
+) -> int:
+    """Low-level dpftrf_oz."""
+    _validate64(A, "A")
+    return _dpftrf_oz_C(
+        handle, transr, uplo, n, A.data_ptr(),
+        *_oz_args(handle, mantissa_bits, workspace_bytes, mem_budget_bytes),
+    )
+
+
+def dpftrs_oz(
+    C: torch.Tensor,
+    B: torch.Tensor,
+    *,
+    n: int = None,
+    transr: str = "T",
+    uplo: str = "U",
+    min_rhs: int = None,
+    mantissa_bits: int = None,
+    workspace_bytes: int = 0,
+    mem_budget_bytes: int = 0,
+) -> None:
+    """Solve A * X = B in place from the RFP Cholesky factor with emulated FP64; see
+    :func:`dpftrs`. With fewer than ``min_rhs`` right-hand sides (None: measured default,
+    0: never) the native routine is used."""
+    _validate64(C, "C")
+    if n is None:
+        n = _n_from_rfp(C.numel())
+    if B.dtype != torch.float64 or not B.is_cuda:
+        raise ValueError("B must be a float64 CUDA tensor")
+    if B.ndim not in (1, 2) or B.shape[0] != n:
+        raise ValueError(f"B must have {n} rows, got shape {tuple(B.shape)}")
+    B2 = B if B.ndim == 2 else B.unsqueeze(1)
+    X = B2.t().contiguous()  # the library wants column-major right-hand sides
+    dpftrs_oz_raw(
+        _get_handle(), _op(transr), _fill(uplo), n, B2.shape[1], C, X, n, min_rhs=min_rhs,
+        mantissa_bits=mantissa_bits, workspace_bytes=workspace_bytes,
+        mem_budget_bytes=mem_budget_bytes,
+    )
+    B2.copy_(X.t())
+
+
+def dpftrs_oz_raw(
+    handle: Handle, transr: int, uplo: int, n: int, nrhs: int, A: torch.Tensor, B: torch.Tensor,
+    ldb: int, *, min_rhs: int = None, mantissa_bits: int = None, workspace_bytes: int = 0,
+    mem_budget_bytes: int = 0,
+) -> None:
+    """Low-level dpftrs_oz (B column-major)."""
+    _validate64(A, "A")
+    _validate64(B, "B")
+    _dpftrs_oz_C(
+        handle, transr, uplo, n, nrhs, A.data_ptr(), B.data_ptr(), ldb,
+        -1 if min_rhs is None else int(min_rhs),
+        *_oz_args(handle, mantissa_bits, workspace_bytes, mem_budget_bytes),
+    )
+
+
+def dpftri_oz(
+    C: torch.Tensor,
+    *,
+    n: int = None,
+    transr: str = "T",
+    uplo: str = "U",
+    mantissa_bits: int = None,
+    workspace_bytes: int = 0,
+    mem_budget_bytes: int = 0,
+) -> None:
+    """Compute A^{-1} in place from the RFP Cholesky factor with emulated FP64; see
+    :func:`dpftri`. Unlike dpftri it needs no second copy of the matrix."""
+    if n is None:
+        n = _n_from_rfp(C.numel())
+    dpftri_oz_raw(
+        _get_handle(), _op(transr), _fill(uplo), n, C, mantissa_bits=mantissa_bits,
+        workspace_bytes=workspace_bytes, mem_budget_bytes=mem_budget_bytes,
+    )
+
+
+def dpftri_oz_raw(
+    handle: Handle, transr: int, uplo: int, n: int, A: torch.Tensor,
+    *, mantissa_bits: int = None, workspace_bytes: int = 0, mem_budget_bytes: int = 0,
+) -> None:
+    """Low-level dpftri_oz."""
+    _validate64(A, "A")
+    _dpftri_oz_C(
+        handle, transr, uplo, n, A.data_ptr(),
+        *_oz_args(handle, mantissa_bits, workspace_bytes, mem_budget_bytes),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 __all__ = [
@@ -2094,6 +2450,18 @@ __all__ = [
     "dlansf",
     "dpfcon",
     "dpftrf_rcond",
+    # High-level API — emulated double precision
+    "dsfrk_oz",
+    "dsfr2k_oz",
+    "dsfmm_oz",
+    "dpftrf_oz",
+    "dpftrs_oz",
+    "dpftri_oz",
+    "set_oz_mantissa_bits",
+    "get_oz_mantissa_bits",
+    "release_oz_cache",
+    "oz_available",
+    "cublas_version",
     # Diagonal utilities
     "rfp_diag_indices",
     "add_to_diagonal",
@@ -2133,6 +2501,12 @@ __all__ = [
     "dstrttf_raw",
     "dstfttr_raw",
     "dpfcon_raw",
+    "dsfrk_oz_raw",
+    "dsfr2k_oz_raw",
+    "dsfmm_oz_raw",
+    "dpftrf_oz_raw",
+    "dpftrs_oz_raw",
+    "dpftri_oz_raw",
     "Handle",
     # Integer enum constants
     "OP_N",

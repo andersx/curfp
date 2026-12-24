@@ -16,7 +16,7 @@ dependencies = [
 
 [tool.scikit-build]
 cmake.build-type = "Release"
-cmake.args = ["-DCURFP_BUILD_PYTHON=ON", "-DCMAKE_CUDA_ARCHITECTURES=60"]
+cmake.args = ["-DCURFP_BUILD_PYTHON=ON"]
 
 [tool.setuptools.package-data]
 curfp = ["*.so"]
