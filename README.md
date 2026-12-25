@@ -46,13 +46,19 @@ All operations support all 8 RFP storage variants (N/T transr × L/U uplo ×
 odd/even N), are validated against NumPy/SciPy, and accept a CUDA stream for
 asynchronous execution.
 
+Each function also has a double-precision version (`dsfrk`, `dpftrf`, ..., `dstrttf`, `dstfttr`). On
+GPUs with slow native FP64, use the [emulated versions](#fast-double-precision-on-consumer-gpus).
+
 ## Requirements
 
-- CUDA toolkit (tested with CUDA 12)
+- CUDA toolkit 13.1 or later (tested with 13.5.1); the `*_oz` functions need cuBLAS 13.7 (CUDA 13.4) or later.
+  Commit `76df50e` is the last one that builds with CUDA 12.
 - cuBLAS and cuSOLVER (included with CUDA toolkit)
 - CMake >= 3.18
 - Python >= 3.8
 - [uv](https://docs.astral.sh/uv/)
+- For the `*_oz` functions, a PyTorch build that brings a recent enough cuBLAS, for example
+  `pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cu135`
 
 ## Install
 
@@ -62,8 +68,8 @@ cd curfp
 make
 ```
 
-This creates a `.venv` and installs the package (including `torch` and `pytest`)
-into it. The C library and Python extension are built automatically via
+This creates a `.venv` and installs the package into it, with `torch` and what the
+tests need (`pip install .` alone installs only `torch`; the examples need `.[examples]`). The C library and Python extension are built automatically via
 [scikit-build-core](https://scikit-build-core.readthedocs.io/).
 
 To use a different Python version:
@@ -131,6 +137,44 @@ tri   = torch.triu(dense)
 arf   = curfp.strttf(tri, uplo='U')     # dense upper triangle -> RFP
 full  = curfp.stfttr(arf, uplo='U')     # RFP -> dense upper triangle
 ```
+
+## Fast double precision on consumer GPUs
+
+Consumer GPUs run native FP64 at about 1/64 of their FP32 speed. Six routines have an `_oz` version
+that does the large matrix products with cuBLAS's emulated FP64 (the Ozaki scheme) instead:
+
+```python
+curfp.dsfrk_oz(A, C)                     # C = A @ A.T, same arguments as dsfrk
+curfp.add_to_diagonal(C, 1.0)
+curfp.dpftrf_oz(C)
+curfp.dpftrs_oz(C, B)                    # B is n×nrhs
+curfp.dpftri_oz(C)                       # explicit inverse, in place
+D = curfp.dsfmm_oz(C, B)                 # also dsfr2k_oz(A, B, C)
+```
+
+TFLOPS on an RTX 5070 Ti at n = 32768 (k or right-hand sides = 4096):
+
+| Function | Native | Automatic precision | `mantissa_bits=55` |
+|---|---|---|---|
+| `dsfrk_oz` | 0.66 | 9.5 | 15.8 |
+| `dsfr2k_oz` | 0.70 | 9.6 | 15.7 |
+| `dsfmm_oz` | 0.66 | 9.0 | 15.4 |
+| `dpftrf_oz` | 0.65 | 6.5 | 10.7 |
+| `dpftrs_oz` | 0.65 | 7.0 | 12.3 |
+| `dpftri_oz` | 0.54 | 6.3 | 11.3 |
+
+- **Precision.** By default cuBLAS picks the number of bits per product, and results are about as
+  accurate as native FP64 or better. `mantissa_bits=55` (or `curfp.set_oz_mantissa_bits(55)` for all
+  later calls) is faster, but only safe for well-scaled data: with rows spanning 8 orders of
+  magnitude, errors grew to about 1e-8.
+- **Memory.** The matrix stays in RFP format. The emulation workspace takes 1 GiB, or 2 GiB above
+  n = 16384, plus some scratch, and is kept between calls. `curfp.release_oz_cache()` frees it, and
+  `workspace_bytes` or `mem_budget_bytes` change it.
+- **Few right-hand sides.** `dsfmm_oz` and `dpftrs_oz` use the native routine below about 100
+  right-hand sides, where it is faster (`min_rhs`).
+- Unlike the native routines, these return only when the GPU has finished.
+
+The C functions (`curfpDpftrfOz`, ...) and all their options are described in `include/curfp.h`.
 
 ## Memory advantage
 
@@ -519,7 +563,9 @@ All operations are validated against NumPy/SciPy for correctness across all 8
 RFP storage variants, with matrix sizes from 1 to 128+ (both even and odd).
 
 ```bash
-make test                                              # all Python tests (1610 total)
+make test                                              # all Python tests
+make test-c                                            # C++ tests (quick versions)
+BUILD=build ./run_oz_tests.sh                          # full tests of the *_oz routines (~7 min)
 uv run pytest python_tests/test_vs_lapack.py           # ssfrk / spftrf / spftrs vs LAPACK
 uv run pytest python_tests/test_stfttr_strttf.py       # format conversion
 uv run pytest python_tests/test_spftri.py              # inversion vs numpy.linalg.inv
@@ -530,4 +576,6 @@ uv run pytest python_tests/test_ssfr.py                # rank-1 update vs numpy
 uv run pytest python_tests/test_ssfr2.py               # rank-2 update vs numpy
 uv run pytest python_tests/test_ssfr2k.py              # rank-2k update vs numpy
 uv run pytest python_tests/test_ssfmm.py               # symmetric matmul vs numpy
+uv run pytest python_tests/test_oz.py                  # FP64-emulated routines
+uv run pytest python_tests/test_checks.py              # argument checks, threads
 ```

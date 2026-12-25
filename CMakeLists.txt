@@ -1,4 +1,11 @@
 cmake_minimum_required(VERSION 3.18)
+
+# The oldest architecture CUDA 13 supports, unless the caller chose one. This has to come before
+# project(), which fills in the compiler's own default.
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
+    set(CMAKE_CUDA_ARCHITECTURES 75 CACHE STRING "GPU architectures to build for")
+endif()
+
 project(curfp LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 14)
@@ -6,20 +13,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 14)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-# sm_60 is the minimum that supports native double-precision atomicAdd; CUDA 13 dropped
-# everything before sm_75. Applied only if the caller has not chosen an architecture
-# (project() itself fills in the compiler's default, so test the cache and the environment).
-if(NOT DEFINED CACHE{CMAKE_CUDA_ARCHITECTURES} OR CURFP_DEFAULT_CUDA_ARCH)
-    set(CURFP_DEFAULT_CUDA_ARCH ON CACHE INTERNAL "")
-    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13)
-        set(CMAKE_CUDA_ARCHITECTURES 75)
-    else()
-        set(CMAKE_CUDA_ARCHITECTURES 60)
-    endif()
-endif()
 message(STATUS "curfp: CUDA architectures ${CMAKE_CUDA_ARCHITECTURES}")
 
-find_package(CUDAToolkit REQUIRED)
+# cuBLAS has the FP64 emulation controls since CUDA 13.1; Ozaki-II itself comes with 13.4.
+find_package(CUDAToolkit 13.1 REQUIRED)
 
 # ---------------------------------------------------------------------------
 # C library

@@ -4,7 +4,7 @@ PYTHON_VER := 3.14
 NPROC      := $(shell nproc 2>/dev/null || echo 4)
 UV         := uv
 
-.PHONY: all venv install test test-c test-py clean distclean help
+.PHONY: all venv install build-c test test-c test-py clean distclean help
 
 all: install
 
@@ -16,10 +16,10 @@ $(VENV_DIR)/pyvenv.cfg:
 
 # Install the package into the venv (builds C library + Python extension via scikit-build-core)
 install: venv
-	$(UV) pip install -e .
+	$(UV) pip install -e ".[test]"
 
-# C++ tests only (requires a prior cmake build in BUILD_DIR)
-test-c: $(BUILD_DIR)/libcurfp.so
+# C++ tests only
+test-c: build-c
 	cd $(BUILD_DIR) && ctest --output-on-failure
 
 # Python tests
@@ -28,11 +28,10 @@ test-py: install
 
 test: test-py
 
-# C-only cmake build for running C++ tests without pip
-$(BUILD_DIR)/libcurfp.so: $(wildcard src/*.cpp) $(wildcard include/*.h) CMakeLists.txt
-	mkdir -p $(BUILD_DIR)
-	cd $(BUILD_DIR) && cmake .. -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release
-	$(MAKE) -C $(BUILD_DIR) -j$(NPROC)
+# C-only build without pip. Always runs CMake, which knows what is out of date.
+build-c:
+	cmake -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=Release
+	cmake --build $(BUILD_DIR) -j$(NPROC)
 
 # Cleanup
 clean:
