@@ -203,6 +203,35 @@ def _validate64(t: torch.Tensor, name: str) -> None:
         raise ValueError(f"{name} must be float64 (got {t.dtype})")
 
 
+def _ptr(t: torch.Tensor, name: str, need: int) -> int:
+    """Device address of ``t``, which must hold at least ``need`` elements: the C library cannot
+    check that, and would read or write past the end. Inputs that are not read because alpha is 0
+    need none."""
+    if t.numel() < need:
+        raise ValueError(f"{name} has {t.numel()} elements, but the given sizes need {need}")
+    return t.data_ptr()
+
+
+def _rfp(n: int) -> int:
+    """Elements of an RFP array of order n."""
+    return n * (n + 1) // 2
+
+
+def _dense(rows: int, cols: int, ld: int) -> int:
+    """Elements spanned by a column-major rows×cols matrix."""
+    return ld * (cols - 1) + rows if rows > 0 and cols > 0 else 0
+
+
+def _rank(trans: int, n: int, k: int, ld: int) -> int:
+    """Elements spanned by the column-major factor of a rank-k update."""
+    return _dense(n, k, ld) if trans == OP_N else _dense(k, n, ld)
+
+
+def _vec(n: int, inc: int) -> int:
+    """Elements spanned by a vector of length n."""
+    return (n - 1) * abs(inc) + 1 if n > 0 else 0
+
+
 # ---------------------------------------------------------------------------
 # RFP diagonal utilities
 # ---------------------------------------------------------------------------
@@ -363,10 +392,10 @@ def ssfrk_raw(
         n,
         k,
         float(alpha),
-        A.data_ptr(),
+        _ptr(A, "A", _rank(trans, n, k, lda) if alpha else 0),
         lda,
         float(beta),
-        C.data_ptr(),
+        _ptr(C, "C", _rfp(n)),
     )
 
 
@@ -382,7 +411,7 @@ def spftrf_raw(
     Returns info: 0 = success, >0 = leading minor of order info not positive definite.
     """
     _validate(A, "A")
-    return _spftrf_C(handle, transr, uplo, n, A.data_ptr())
+    return _spftrf_C(handle, transr, uplo, n, _ptr(A, "A", _rfp(n)))
 
 
 def spftrs_raw(
@@ -401,7 +430,9 @@ def spftrs_raw(
     """
     _validate(A, "A")
     _validate(B, "B")
-    _spftrs_C(handle, transr, uplo, n, nrhs, A.data_ptr(), B.data_ptr(), ldb)
+    _spftrs_C(
+        handle, transr, uplo, n, nrhs, _ptr(A, "A", _rfp(n)), _ptr(B, "B", _dense(n, nrhs, ldb)), ldb,
+    )
 
 
 def spftri_raw(
@@ -416,7 +447,7 @@ def spftri_raw(
     Overwrites A (RFP Cholesky factor from spftrf) with the inverse A^{-1}.
     """
     _validate(A, "A")
-    _spftri_C(handle, transr, uplo, n, A.data_ptr())
+    _spftri_C(handle, transr, uplo, n, _ptr(A, "A", _rfp(n)))
 
 
 # ---------------------------------------------------------------------------
@@ -463,7 +494,7 @@ def ssfrk(
     if k is None:
         k = A.shape[1] if trans_upper == "T" else A.shape[0]
     if lda is None:
-        lda = A.shape[1] if trans_upper == "T" else A.shape[0]
+        lda = A.shape[-1]
 
     _ssfrk_C(
         _get_handle(),
@@ -473,10 +504,10 @@ def ssfrk(
         n,
         k,
         float(alpha),
-        A.data_ptr(),
+        _ptr(A, "A", _rank(_op(trans), n, k, lda) if alpha else 0),
         lda,
         float(beta),
-        C.data_ptr(),
+        _ptr(C, "C", _rfp(n)),
     )
 
 
@@ -507,7 +538,7 @@ def spftrf(
     if n is None:
         n = _n_from_rfp(C.numel())
 
-    info = _spftrf_C(_get_handle(), _op(transr), _fill(uplo), n, C.data_ptr())
+    info = _spftrf_C(_get_handle(), _op(transr), _fill(uplo), n, _ptr(C, "C", _rfp(n)))
     if check and info != 0:
         raise torch.linalg.LinAlgError(
             f"spftrf: matrix is not positive definite "
@@ -568,8 +599,8 @@ def spftrs(
         _fill(uplo),
         n,
         nrhs,
-        C.data_ptr(),
-        B_f.data_ptr(),
+        _ptr(C, "C", _rfp(n)),
+        _ptr(B_f, "B", _dense(n, nrhs, n)),
         n,  # ldb = n (column-major leading dimension)
     )
 
@@ -606,11 +637,11 @@ def ssfmv_raw(
         uplo,
         n,
         float(alpha),
-        arf.data_ptr(),
-        x.data_ptr(),
+        _ptr(arf, "arf", _rfp(n) if alpha else 0),
+        _ptr(x, "x", _vec(n, incx) if alpha else 0),
         incx,
         float(beta),
-        y.data_ptr(),
+        _ptr(y, "y", _vec(n, incy)),
         incy,
     )
 
@@ -663,11 +694,11 @@ def ssfmv(
         _fill(uplo),
         n,
         float(alpha),
-        arf.data_ptr(),
-        x.data_ptr(),
+        _ptr(arf, "arf", _rfp(n) if alpha else 0),
+        _ptr(x, "x", _vec(n, 1) if alpha else 0),
         1,
         float(beta),
-        y.data_ptr(),
+        _ptr(y, "y", _vec(n, 1)),
         1,
     )
     return y
@@ -695,7 +726,7 @@ def spftri(
     _validate(C, "C")
     if n is None:
         n = _n_from_rfp(C.numel())
-    _spftri_C(_get_handle(), _op(transr), _fill(uplo), n, C.data_ptr())
+    _spftri_C(_get_handle(), _op(transr), _fill(uplo), n, _ptr(C, "C", _rfp(n)))
 
 
 # ---------------------------------------------------------------------------
@@ -713,7 +744,9 @@ def strttf_raw(
     """Low-level full triangular → RFP format conversion."""
     _validate(A, "A")
     _validate(arf, "arf")
-    _strttf_C(handle, transr, uplo, n, A.data_ptr(), lda, arf.data_ptr())
+    _strttf_C(
+        handle, transr, uplo, n, _ptr(A, "A", _dense(n, n, lda)), lda, _ptr(arf, "arf", _rfp(n)),
+    )
 
 
 def stfttr_raw(
@@ -728,7 +761,9 @@ def stfttr_raw(
     """Low-level RFP format → full triangular conversion."""
     _validate(arf, "arf")
     _validate(A, "A")
-    _stfttr_C(handle, transr, uplo, n, arf.data_ptr(), A.data_ptr(), lda)
+    _stfttr_C(
+        handle, transr, uplo, n, _ptr(arf, "arf", _rfp(n)), _ptr(A, "A", _dense(n, n, lda)), lda,
+    )
 
 
 def strttf(
@@ -760,7 +795,8 @@ def strttf(
     nt = n * (n + 1) // 2
     arf = torch.empty(nt, dtype=torch.float32, device=A.device)
     _strttf_C(
-        _get_handle(), _op(transr), _fill(uplo), n, A.data_ptr(), n, arf.data_ptr()
+        _get_handle(), _op(transr), _fill(uplo), n, _ptr(A, "A", _dense(n, n, n)), n,
+        _ptr(arf, "arf", _rfp(n))
     )
     return arf
 
@@ -791,7 +827,8 @@ def stfttr(
         n = _n_from_rfp(arf.numel())
     A = torch.zeros(n, n, dtype=torch.float32, device=arf.device)
     _stfttr_C(
-        _get_handle(), _op(transr), _fill(uplo), n, arf.data_ptr(), A.data_ptr(), n
+        _get_handle(), _op(transr), _fill(uplo), n, _ptr(arf, "arf", _rfp(n)),
+        _ptr(A, "A", _dense(n, n, n)), n
     )
     return A
 
@@ -810,7 +847,7 @@ def slansf_raw(
     Use integer norm constants: ``curfp.NORM_MAX``, ``curfp.NORM_ONE``, ``curfp.NORM_FRO``.
     """
     _validate(C, "C")
-    return float(_slansf_C(handle, norm, transr, uplo, n, C.data_ptr()))
+    return float(_slansf_C(handle, norm, transr, uplo, n, _ptr(C, "C", _rfp(n))))
 
 
 def slansf(
@@ -852,7 +889,7 @@ def slansf(
     if n is None:
         n = _n_from_rfp(C.numel())
     return float(
-        _slansf_C(_get_handle(), _norm(norm), _op(transr), _fill(uplo), n, C.data_ptr())
+        _slansf_C(_get_handle(), _norm(norm), _op(transr), _fill(uplo), n, _ptr(C, "C", _rfp(n)))
     )
 
 
@@ -869,7 +906,7 @@ def spfcon_raw(
     Returns rcond = 1 / (||A^{-1}||_1 * anorm).
     """
     _validate(C, "C")
-    return float(_spfcon_C(handle, transr, uplo, n, C.data_ptr(), float(anorm)))
+    return float(_spfcon_C(handle, transr, uplo, n, _ptr(C, "C", _rfp(n)), float(anorm)))
 
 
 def spfcon(
@@ -920,7 +957,7 @@ def spfcon(
         n = _n_from_rfp(C.numel())
     return float(
         _spfcon_C(
-            _get_handle(), _op(transr), _fill(uplo), n, C.data_ptr(), float(anorm)
+            _get_handle(), _op(transr), _fill(uplo), n, _ptr(C, "C", _rfp(n)), float(anorm)
         )
     )
 
@@ -960,9 +997,9 @@ def spftrf_rcond(
     if n is None:
         n = _n_from_rfp(C.numel())
     anorm = float(
-        _slansf_C(_get_handle(), NORM_ONE, _op(transr), _fill(uplo), n, C.data_ptr())
+        _slansf_C(_get_handle(), NORM_ONE, _op(transr), _fill(uplo), n, _ptr(C, "C", _rfp(n)))
     )
-    info = _spftrf_C(_get_handle(), _op(transr), _fill(uplo), n, C.data_ptr())
+    info = _spftrf_C(_get_handle(), _op(transr), _fill(uplo), n, _ptr(C, "C", _rfp(n)))
     if check and info != 0:
         raise torch.linalg.LinAlgError(
             f"spftrf_rcond: matrix is not positive definite "
@@ -971,7 +1008,7 @@ def spftrf_rcond(
     if info != 0 or anorm == 0.0:
         return 0.0
     return float(
-        _spfcon_C(_get_handle(), _op(transr), _fill(uplo), n, C.data_ptr(), anorm)
+        _spfcon_C(_get_handle(), _op(transr), _fill(uplo), n, _ptr(C, "C", _rfp(n)), anorm)
     )
 
 
@@ -1009,9 +1046,9 @@ def ssfr(
         _fill(uplo),
         n,
         float(alpha),
-        x.data_ptr(),
+        _ptr(x, "x", _vec(n, 1) if alpha else 0),
         1,
-        arf.data_ptr(),
+        _ptr(arf, "arf", _rfp(n)),
     )
 
 
@@ -1028,7 +1065,9 @@ def ssfr_raw(
     """Low-level ssfr: integer enum params, explicit incx."""
     _validate(x, "x")
     _validate(arf, "arf")
-    _ssfr_C(handle, transr, uplo, n, float(alpha), x.data_ptr(), incx, arf.data_ptr())
+    _ssfr_C(
+        handle, transr, uplo, n, float(alpha), _ptr(x, "x", _vec(n, incx) if alpha else 0), incx, _ptr(arf, "arf", _rfp(n)),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1071,11 +1110,11 @@ def ssfr2(
         _fill(uplo),
         n,
         float(alpha),
-        x.data_ptr(),
+        _ptr(x, "x", _vec(n, 1) if alpha else 0),
         1,
-        y.data_ptr(),
+        _ptr(y, "y", _vec(n, 1) if alpha else 0),
         1,
-        arf.data_ptr(),
+        _ptr(arf, "arf", _rfp(n)),
     )
 
 
@@ -1101,11 +1140,11 @@ def ssfr2_raw(
         uplo,
         n,
         float(alpha),
-        x.data_ptr(),
+        _ptr(x, "x", _vec(n, incx) if alpha else 0),
         incx,
-        y.data_ptr(),
+        _ptr(y, "y", _vec(n, incy) if alpha else 0),
         incy,
-        arf.data_ptr(),
+        _ptr(arf, "arf", _rfp(n)),
     )
 
 
@@ -1156,9 +1195,9 @@ def ssfr2k(
     if k is None:
         k = A.shape[1] if trans_upper == "T" else A.shape[0]
     if lda is None:
-        lda = A.shape[1] if trans_upper == "T" else A.shape[0]
+        lda = A.shape[-1]
     if ldb is None:
-        ldb = B.shape[1] if trans_upper == "T" else B.shape[0]
+        ldb = B.shape[-1]
     _ssfr2k_C(
         _get_handle(),
         _op(transr),
@@ -1167,12 +1206,12 @@ def ssfr2k(
         n,
         k,
         float(alpha),
-        A.data_ptr(),
+        _ptr(A, "A", _rank(_op(trans), n, k, lda) if alpha else 0),
         lda,
-        B.data_ptr(),
+        _ptr(B, "B", _rank(_op(trans), n, k, ldb) if alpha else 0),
         ldb,
         float(beta),
-        C.data_ptr(),
+        _ptr(C, "C", _rfp(n)),
     )
 
 
@@ -1203,12 +1242,12 @@ def ssfr2k_raw(
         n,
         k,
         float(alpha),
-        A.data_ptr(),
+        _ptr(A, "A", _rank(trans, n, k, lda) if alpha else 0),
         lda,
-        B.data_ptr(),
+        _ptr(B, "B", _rank(trans, n, k, ldb) if alpha else 0),
         ldb,
         float(beta),
-        C.data_ptr(),
+        _ptr(C, "C", _rfp(n)),
     )
 
 
@@ -1282,11 +1321,11 @@ def ssfmm(
         n,
         m,
         float(alpha),
-        arf.data_ptr(),
-        B.data_ptr(),
+        _ptr(arf, "arf", _rfp(n_A) if alpha else 0),
+        _ptr(B, "B", _dense(n, m, max(n, 1)) if alpha else 0),
         max(n, 1),
         float(beta),
-        C.data_ptr(),
+        _ptr(C, "C", _dense(n, m, max(n, 1))),
         max(n, 1),
     )
     return C
@@ -1319,11 +1358,11 @@ def ssfmm_raw(
         m,
         n,
         float(alpha),
-        arf.data_ptr(),
-        B.data_ptr(),
+        _ptr(arf, "arf", _rfp(m if side == SIDE_LEFT else n) if alpha else 0),
+        _ptr(B, "B", _dense(m, n, ldb) if alpha else 0),
         ldb,
         float(beta),
-        C.data_ptr(),
+        _ptr(C, "C", _dense(m, n, ldc)),
         ldc,
     )
 
@@ -1362,7 +1401,8 @@ def dstrttf(
     nt = n * (n + 1) // 2
     arf = torch.empty(nt, dtype=torch.float64, device=A.device)
     _dstrttf_C(
-        _get_handle(), _op(transr), _fill(uplo), n, A.data_ptr(), n, arf.data_ptr()
+        _get_handle(), _op(transr), _fill(uplo), n, _ptr(A, "A", _dense(n, n, n)), n,
+        _ptr(arf, "arf", _rfp(n))
     )
     return arf
 
@@ -1390,7 +1430,8 @@ def dstfttr(
         n = _n_from_rfp(arf.numel())
     A = torch.zeros(n, n, dtype=torch.float64, device=arf.device)
     _dstfttr_C(
-        _get_handle(), _op(transr), _fill(uplo), n, arf.data_ptr(), A.data_ptr(), n
+        _get_handle(), _op(transr), _fill(uplo), n, _ptr(arf, "arf", _rfp(n)),
+        _ptr(A, "A", _dense(n, n, n)), n
     )
     return A
 
@@ -1407,7 +1448,9 @@ def dstrttf_raw(
     """Low-level full triangular → double RFP format conversion."""
     _validate64(A, "A")
     _validate64(arf, "arf")
-    _dstrttf_C(handle, transr, uplo, n, A.data_ptr(), lda, arf.data_ptr())
+    _dstrttf_C(
+        handle, transr, uplo, n, _ptr(A, "A", _dense(n, n, lda)), lda, _ptr(arf, "arf", _rfp(n)),
+    )
 
 
 def dstfttr_raw(
@@ -1422,7 +1465,9 @@ def dstfttr_raw(
     """Low-level double RFP format → full triangular conversion."""
     _validate64(arf, "arf")
     _validate64(A, "A")
-    _dstfttr_C(handle, transr, uplo, n, arf.data_ptr(), A.data_ptr(), lda)
+    _dstfttr_C(
+        handle, transr, uplo, n, _ptr(arf, "arf", _rfp(n)), _ptr(A, "A", _dense(n, n, lda)), lda,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1450,7 +1495,7 @@ def dsfrk(
     if k is None:
         k = A.shape[1] if trans_upper == "T" else A.shape[0]
     if lda is None:
-        lda = A.shape[1] if trans_upper == "T" else A.shape[0]
+        lda = A.shape[-1]
     _dsfrk_C(
         _get_handle(),
         _op(transr),
@@ -1459,10 +1504,10 @@ def dsfrk(
         n,
         k,
         float(alpha),
-        A.data_ptr(),
+        _ptr(A, "A", _rank(_op(trans), n, k, lda) if alpha else 0),
         lda,
         float(beta),
-        C.data_ptr(),
+        _ptr(C, "C", _rfp(n)),
     )
 
 
@@ -1490,10 +1535,10 @@ def dsfrk_raw(
         n,
         k,
         float(alpha),
-        A.data_ptr(),
+        _ptr(A, "A", _rank(trans, n, k, lda) if alpha else 0),
         lda,
         float(beta),
-        C.data_ptr(),
+        _ptr(C, "C", _rfp(n)),
     )
 
 
@@ -1512,7 +1557,7 @@ def dpftrf(
     _validate64(C, "C")
     if n is None:
         n = _n_from_rfp(C.numel())
-    info = _dpftrf_C(_get_handle(), _op(transr), _fill(uplo), n, C.data_ptr())
+    info = _dpftrf_C(_get_handle(), _op(transr), _fill(uplo), n, _ptr(C, "C", _rfp(n)))
     if check and info != 0:
         raise torch.linalg.LinAlgError(
             f"dpftrf: matrix is not positive definite "
@@ -1530,7 +1575,7 @@ def dpftrf_raw(
 ) -> int:
     """Low-level dpftrf."""
     _validate64(A, "A")
-    return _dpftrf_C(handle, transr, uplo, n, A.data_ptr())
+    return _dpftrf_C(handle, transr, uplo, n, _ptr(A, "A", _rfp(n)))
 
 
 # ---------------------------------------------------------------------------
@@ -1564,8 +1609,8 @@ def dpftrs(
         _fill(uplo),
         n,
         nrhs,
-        C.data_ptr(),
-        B_f.data_ptr(),
+        _ptr(C, "C", _rfp(n)),
+        _ptr(B_f, "B", _dense(n, nrhs, n)),
         n,
     )
     B.copy_(B_f.t())
@@ -1586,7 +1631,9 @@ def dpftrs_raw(
     """Low-level dpftrs."""
     _validate64(A, "A")
     _validate64(B, "B")
-    _dpftrs_C(handle, transr, uplo, n, nrhs, A.data_ptr(), B.data_ptr(), ldb)
+    _dpftrs_C(
+        handle, transr, uplo, n, nrhs, _ptr(A, "A", _rfp(n)), _ptr(B, "B", _dense(n, nrhs, ldb)), ldb,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1603,7 +1650,7 @@ def dpftri(
     _validate64(C, "C")
     if n is None:
         n = _n_from_rfp(C.numel())
-    _dpftri_C(_get_handle(), _op(transr), _fill(uplo), n, C.data_ptr())
+    _dpftri_C(_get_handle(), _op(transr), _fill(uplo), n, _ptr(C, "C", _rfp(n)))
 
 
 def dpftri_raw(
@@ -1615,7 +1662,7 @@ def dpftri_raw(
 ) -> None:
     """Low-level dpftri."""
     _validate64(A, "A")
-    _dpftri_C(handle, transr, uplo, n, A.data_ptr())
+    _dpftri_C(handle, transr, uplo, n, _ptr(A, "A", _rfp(n)))
 
 
 # ---------------------------------------------------------------------------
@@ -1650,11 +1697,11 @@ def dsfmv(
         _fill(uplo),
         n,
         float(alpha),
-        arf.data_ptr(),
-        x.data_ptr(),
+        _ptr(arf, "arf", _rfp(n) if alpha else 0),
+        _ptr(x, "x", _vec(n, 1) if alpha else 0),
         1,
         float(beta),
-        y.data_ptr(),
+        _ptr(y, "y", _vec(n, 1)),
         1,
     )
     return y
@@ -1683,11 +1730,11 @@ def dsfmv_raw(
         uplo,
         n,
         float(alpha),
-        arf.data_ptr(),
-        x.data_ptr(),
+        _ptr(arf, "arf", _rfp(n) if alpha else 0),
+        _ptr(x, "x", _vec(n, incx) if alpha else 0),
         incx,
         float(beta),
-        y.data_ptr(),
+        _ptr(y, "y", _vec(n, incy)),
         incy,
     )
 
@@ -1708,7 +1755,7 @@ def dlansf(
     if n is None:
         n = _n_from_rfp(C.numel())
     return float(
-        _dlansf_C(_get_handle(), _norm(norm), _op(transr), _fill(uplo), n, C.data_ptr())
+        _dlansf_C(_get_handle(), _norm(norm), _op(transr), _fill(uplo), n, _ptr(C, "C", _rfp(n)))
     )
 
 
@@ -1722,7 +1769,7 @@ def dlansf_raw(
 ) -> float:
     """Low-level dlansf."""
     _validate64(C, "C")
-    return float(_dlansf_C(handle, norm, transr, uplo, n, C.data_ptr()))
+    return float(_dlansf_C(handle, norm, transr, uplo, n, _ptr(C, "C", _rfp(n))))
 
 
 # ---------------------------------------------------------------------------
@@ -1742,7 +1789,7 @@ def dpfcon(
         n = _n_from_rfp(C.numel())
     return float(
         _dpfcon_C(
-            _get_handle(), _op(transr), _fill(uplo), n, C.data_ptr(), float(anorm)
+            _get_handle(), _op(transr), _fill(uplo), n, _ptr(C, "C", _rfp(n)), float(anorm)
         )
     )
 
@@ -1757,7 +1804,7 @@ def dpfcon_raw(
 ) -> float:
     """Low-level dpfcon."""
     _validate64(C, "C")
-    return float(_dpfcon_C(handle, transr, uplo, n, C.data_ptr(), float(anorm)))
+    return float(_dpfcon_C(handle, transr, uplo, n, _ptr(C, "C", _rfp(n)), float(anorm)))
 
 
 def dpftrf_rcond(
@@ -1773,9 +1820,9 @@ def dpftrf_rcond(
     if n is None:
         n = _n_from_rfp(C.numel())
     anorm = float(
-        _dlansf_C(_get_handle(), NORM_ONE, _op(transr), _fill(uplo), n, C.data_ptr())
+        _dlansf_C(_get_handle(), NORM_ONE, _op(transr), _fill(uplo), n, _ptr(C, "C", _rfp(n)))
     )
-    info = _dpftrf_C(_get_handle(), _op(transr), _fill(uplo), n, C.data_ptr())
+    info = _dpftrf_C(_get_handle(), _op(transr), _fill(uplo), n, _ptr(C, "C", _rfp(n)))
     if check and info != 0:
         raise torch.linalg.LinAlgError(
             f"dpftrf_rcond: matrix is not positive definite "
@@ -1784,7 +1831,7 @@ def dpftrf_rcond(
     if info != 0 or anorm == 0.0:
         return 0.0
     return float(
-        _dpfcon_C(_get_handle(), _op(transr), _fill(uplo), n, C.data_ptr(), anorm)
+        _dpfcon_C(_get_handle(), _op(transr), _fill(uplo), n, _ptr(C, "C", _rfp(n)), anorm)
     )
 
 
@@ -1813,9 +1860,9 @@ def dsfr(
         _fill(uplo),
         n,
         float(alpha),
-        x.data_ptr(),
+        _ptr(x, "x", _vec(n, 1) if alpha else 0),
         1,
-        arf.data_ptr(),
+        _ptr(arf, "arf", _rfp(n)),
     )
 
 
@@ -1832,7 +1879,9 @@ def dsfr_raw(
     """Low-level dsfr."""
     _validate64(x, "x")
     _validate64(arf, "arf")
-    _dsfr_C(handle, transr, uplo, n, float(alpha), x.data_ptr(), incx, arf.data_ptr())
+    _dsfr_C(
+        handle, transr, uplo, n, float(alpha), _ptr(x, "x", _vec(n, incx) if alpha else 0), incx, _ptr(arf, "arf", _rfp(n)),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1864,11 +1913,11 @@ def dsfr2(
         _fill(uplo),
         n,
         float(alpha),
-        x.data_ptr(),
+        _ptr(x, "x", _vec(n, 1) if alpha else 0),
         1,
-        y.data_ptr(),
+        _ptr(y, "y", _vec(n, 1) if alpha else 0),
         1,
-        arf.data_ptr(),
+        _ptr(arf, "arf", _rfp(n)),
     )
 
 
@@ -1894,11 +1943,11 @@ def dsfr2_raw(
         uplo,
         n,
         float(alpha),
-        x.data_ptr(),
+        _ptr(x, "x", _vec(n, incx) if alpha else 0),
         incx,
-        y.data_ptr(),
+        _ptr(y, "y", _vec(n, incy) if alpha else 0),
         incy,
-        arf.data_ptr(),
+        _ptr(arf, "arf", _rfp(n)),
     )
 
 
@@ -1930,9 +1979,9 @@ def dsfr2k(
     if k is None:
         k = A.shape[1] if trans_upper == "T" else A.shape[0]
     if lda is None:
-        lda = A.shape[1] if trans_upper == "T" else A.shape[0]
+        lda = A.shape[-1]
     if ldb is None:
-        ldb = B.shape[1] if trans_upper == "T" else B.shape[0]
+        ldb = B.shape[-1]
     _dsfr2k_C(
         _get_handle(),
         _op(transr),
@@ -1941,12 +1990,12 @@ def dsfr2k(
         n,
         k,
         float(alpha),
-        A.data_ptr(),
+        _ptr(A, "A", _rank(_op(trans), n, k, lda) if alpha else 0),
         lda,
-        B.data_ptr(),
+        _ptr(B, "B", _rank(_op(trans), n, k, ldb) if alpha else 0),
         ldb,
         float(beta),
-        C.data_ptr(),
+        _ptr(C, "C", _rfp(n)),
     )
 
 
@@ -1977,12 +2026,12 @@ def dsfr2k_raw(
         n,
         k,
         float(alpha),
-        A.data_ptr(),
+        _ptr(A, "A", _rank(trans, n, k, lda) if alpha else 0),
         lda,
-        B.data_ptr(),
+        _ptr(B, "B", _rank(trans, n, k, ldb) if alpha else 0),
         ldb,
         float(beta),
-        C.data_ptr(),
+        _ptr(C, "C", _rfp(n)),
     )
 
 
@@ -2033,11 +2082,11 @@ def dsfmm(
         n,
         m,
         float(alpha),
-        arf.data_ptr(),
-        B.data_ptr(),
+        _ptr(arf, "arf", _rfp(n_A) if alpha else 0),
+        _ptr(B, "B", _dense(n, m, max(n, 1)) if alpha else 0),
         max(n, 1),
         float(beta),
-        C.data_ptr(),
+        _ptr(C, "C", _dense(n, m, max(n, 1))),
         max(n, 1),
     )
     return C
@@ -2070,11 +2119,11 @@ def dsfmm_raw(
         m,
         n,
         float(alpha),
-        arf.data_ptr(),
-        B.data_ptr(),
+        _ptr(arf, "arf", _rfp(m if side == SIDE_LEFT else n) if alpha else 0),
+        _ptr(B, "B", _dense(m, n, ldb) if alpha else 0),
         ldb,
         float(beta),
-        C.data_ptr(),
+        _ptr(C, "C", _dense(m, n, ldc)),
         ldc,
     )
 
@@ -2120,15 +2169,22 @@ def _oz_check_version(v: int) -> None:
         )
 
 
-def _oz_args(handle, mantissa_bits, workspace_bytes, mem_budget_bytes) -> tuple:
+# Below this many right-hand sides the library uses the native routine unless min_rhs says otherwise
+_OZ_MIN_RHS = 48
+
+
+def _oz_args(handle, n, mantissa_bits, workspace_bytes, mem_budget_bytes, nrhs=None, min_rhs=None):
     """Check the library version, make room for the workspace, and return the option arguments."""
     _oz_check_version(handle.cublas_version())
     if mantissa_bits is not None and mantissa_bits < 0:
         raise ValueError(f"mantissa_bits must be None or >= 0, got {mantissa_bits}")
-    # PyTorch keeps freed tensors cached, which the library sees as used memory
-    want = max(int(workspace_bytes), int(mem_budget_bytes), 2 << 30) + (1 << 30)
-    if torch.cuda.mem_get_info()[0] < want:
-        if torch.cuda.memory_reserved() > torch.cuda.memory_allocated():
+    if nrhs is None or nrhs >= (_OZ_MIN_RHS if min_rhs is None or min_rhs < 0 else min_rhs):
+        # PyTorch keeps freed tensors cached, which the library sees as used memory. The library's
+        # own workspace and scratch from earlier calls are reused.
+        default = (1 << 30) if n <= 16384 else (2 << 30)
+        want = max(int(workspace_bytes), int(mem_budget_bytes), default) + (1 << 30)
+        have = torch.cuda.mem_get_info()[0] + handle.oz_cache_size()
+        if have < want and torch.cuda.memory_reserved() > torch.cuda.memory_allocated():
             torch.cuda.empty_cache()
     bits = -1 if mantissa_bits is None else int(mantissa_bits)
     return bits, int(workspace_bytes), int(mem_budget_bytes)
@@ -2171,10 +2227,11 @@ def dsfrk_oz(
     """Symmetric rank-k update into RFP storage with emulated FP64; see :func:`dsfrk`."""
     if n is None:
         n = _n_from_rfp(C.numel())
-    rows = A.shape[1] if trans.upper() == "T" else A.shape[0]
+    if k is None:
+        k = A.shape[1] if trans.upper() == "T" else A.shape[0]
     dsfrk_oz_raw(
         _get_handle(), _op(transr), _fill(uplo), _op(trans), n,
-        rows if k is None else k, alpha, A, rows if lda is None else lda, beta, C,
+        k, alpha, A, A.shape[-1] if lda is None else lda, beta, C,
         mantissa_bits=mantissa_bits, workspace_bytes=workspace_bytes,
         mem_budget_bytes=mem_budget_bytes,
     )
@@ -2189,8 +2246,9 @@ def dsfrk_oz_raw(
     _validate64(A, "A")
     _validate64(C, "C")
     _dsfrk_oz_C(
-        handle, transr, uplo, trans, n, k, float(alpha), A.data_ptr(), lda, float(beta),
-        C.data_ptr(), *_oz_args(handle, mantissa_bits, workspace_bytes, mem_budget_bytes),
+        handle, transr, uplo, trans, n, k, float(alpha),
+        _ptr(A, "A", _rank(trans, n, k, lda) if alpha else 0), lda, float(beta),
+        _ptr(C, "C", _rfp(n)), *_oz_args(handle, n, mantissa_bits, workspace_bytes, mem_budget_bytes),
     )
 
 
@@ -2215,11 +2273,12 @@ def dsfr2k_oz(
     """Symmetric rank-2k update in RFP storage with emulated FP64; see :func:`dsfr2k`."""
     if n is None:
         n = _n_from_rfp(C.numel())
-    dim = 1 if trans.upper() == "T" else 0
+    if k is None:
+        k = A.shape[1] if trans.upper() == "T" else A.shape[0]
     dsfr2k_oz_raw(
         _get_handle(), _op(transr), _fill(uplo), _op(trans), n,
-        A.shape[dim] if k is None else k, alpha, A, A.shape[dim] if lda is None else lda,
-        B, B.shape[dim] if ldb is None else ldb, beta, C,
+        k, alpha, A, A.shape[-1] if lda is None else lda,
+        B, B.shape[-1] if ldb is None else ldb, beta, C,
         mantissa_bits=mantissa_bits, workspace_bytes=workspace_bytes,
         mem_budget_bytes=mem_budget_bytes,
     )
@@ -2235,9 +2294,10 @@ def dsfr2k_oz_raw(
     _validate64(B, "B")
     _validate64(C, "C")
     _dsfr2k_oz_C(
-        handle, transr, uplo, trans, n, k, float(alpha), A.data_ptr(), lda, B.data_ptr(), ldb,
-        float(beta), C.data_ptr(),
-        *_oz_args(handle, mantissa_bits, workspace_bytes, mem_budget_bytes),
+        handle, transr, uplo, trans, n, k, float(alpha),
+        _ptr(A, "A", _rank(trans, n, k, lda) if alpha else 0), lda, _ptr(B, "B", _rank(trans, n, k, ldb) if alpha else 0), ldb,
+        float(beta), _ptr(C, "C", _rfp(n)),
+        *_oz_args(handle, n, mantissa_bits, workspace_bytes, mem_budget_bytes),
     )
 
 
@@ -2296,10 +2356,14 @@ def dsfmm_oz_raw(
     _validate64(arf, "arf")
     _validate64(B, "B")
     _validate64(C, "C")
+    n_A, nrhs = (m, n) if side == SIDE_LEFT else (n, m)
     _dsfmm_oz_C(
-        handle, transr, uplo, side, m, n, float(alpha), arf.data_ptr(), B.data_ptr(), ldb,
-        float(beta), C.data_ptr(), ldc, -1 if min_rhs is None else int(min_rhs),
-        *_oz_args(handle, mantissa_bits, workspace_bytes, mem_budget_bytes),
+        handle, transr, uplo, side, m, n, float(alpha), _ptr(arf, "arf", _rfp(n_A) if alpha else 0),
+        _ptr(B, "B", _dense(m, n, ldb) if alpha else 0), ldb,
+        float(beta), _ptr(C, "C", _dense(m, n, ldc)), ldc, -1 if min_rhs is None else int(min_rhs),
+        *_oz_args(
+            handle, n_A, mantissa_bits, workspace_bytes, mem_budget_bytes, nrhs, min_rhs
+        ),
     )
 
 
@@ -2336,8 +2400,8 @@ def dpftrf_oz_raw(
     """Low-level dpftrf_oz."""
     _validate64(A, "A")
     return _dpftrf_oz_C(
-        handle, transr, uplo, n, A.data_ptr(),
-        *_oz_args(handle, mantissa_bits, workspace_bytes, mem_budget_bytes),
+        handle, transr, uplo, n, _ptr(A, "A", _rfp(n)),
+        *_oz_args(handle, n, mantissa_bits, workspace_bytes, mem_budget_bytes),
     )
 
 
@@ -2382,9 +2446,11 @@ def dpftrs_oz_raw(
     _validate64(A, "A")
     _validate64(B, "B")
     _dpftrs_oz_C(
-        handle, transr, uplo, n, nrhs, A.data_ptr(), B.data_ptr(), ldb,
+        handle, transr, uplo, n, nrhs, _ptr(A, "A", _rfp(n)), _ptr(B, "B", _dense(n, nrhs, ldb)), ldb,
         -1 if min_rhs is None else int(min_rhs),
-        *_oz_args(handle, mantissa_bits, workspace_bytes, mem_budget_bytes),
+        *_oz_args(
+            handle, n, mantissa_bits, workspace_bytes, mem_budget_bytes, nrhs, min_rhs
+        ),
     )
 
 
@@ -2415,8 +2481,8 @@ def dpftri_oz_raw(
     """Low-level dpftri_oz."""
     _validate64(A, "A")
     _dpftri_oz_C(
-        handle, transr, uplo, n, A.data_ptr(),
-        *_oz_args(handle, mantissa_bits, workspace_bytes, mem_budget_bytes),
+        handle, transr, uplo, n, _ptr(A, "A", _rfp(n)),
+        *_oz_args(handle, n, mantissa_bits, workspace_bytes, mem_budget_bytes),
     )
 
 
