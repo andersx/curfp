@@ -31,7 +31,7 @@ jobs:
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cuda-nvcc-13-5 libcublas-dev-13-5 \
-            libcusolver-dev-13-5 libcusparse-13-5 libnvjitlink-13-5
+            libcusolver-dev-13-5 libcusparse-13-5 libnvjitlink-13-5 libcurand-dev-13-5
       - name: Build the C library and tests
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
