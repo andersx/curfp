@@ -336,7 +336,9 @@ curfpStatus_t curfpSlansf(curfpHandle_t    handle,
         CHK_CU(cudaMemcpyAsync(&val, arf + (idx - 1), sizeof(float),
                                cudaMemcpyDeviceToHost, stream));
         CHK_CU(cudaStreamSynchronize(stream));
-        *result = fabsf(val);
+        float sum = 0;   /* Isamax ignores NaN, but the sum of absolute values does not */
+        CHK_CB(cublasSasum_64(cb, nt, arf, 1, &sum));
+        *result = isnan(sum) ? sum : fabsf(val);
 
     } else if (norm == CURFP_NORM_ONE) {
         /*
@@ -385,7 +387,9 @@ curfpStatus_t curfpSlansf(curfpHandle_t    handle,
         CHK_CU(cudaMemcpyAsync(&val, d_work + (idx - 1), sizeof(float),
                                cudaMemcpyDeviceToHost, stream));
         CHK_CU(cudaStreamSynchronize(stream));
-        *result = val;   /* already non-negative (fabsf-based column sums) */
+        float sum = 0;   /* as for the max norm */
+        CHK_CB(cublasSasum(cb, n, d_work, 1, &sum));
+        *result = isnan(sum) ? sum : val;
 
     } else if (norm == CURFP_NORM_FRO) {
         /*
@@ -410,10 +414,13 @@ curfpStatus_t curfpSlansf(curfpHandle_t    handle,
         if (p.dim2 > 0)
             CHK_CB(cublasSnrm2(cb, p.dim2, arf + p.off2, p.lda2 + 1, &diag2_nrm));
 
-        float fro_sq = 2.0f * arf_nrm  * arf_nrm
-                     -        diag1_nrm * diag1_nrm
-                     -        diag2_nrm * diag2_nrm;
-        *result = (fro_sq > 0.0f) ? sqrtf(fro_sq) : 0.0f;
+        /* Relative to ||arf||, so that the squares cannot overflow. NaN and infinity are passed on. */
+        if (arf_nrm > 0 && isfinite(arf_nrm)) {
+            float d1 = diag1_nrm / arf_nrm, d2 = diag2_nrm / arf_nrm;
+            *result = arf_nrm * sqrtf(2.0f - d1 * d1 - d2 * d2);
+        } else {
+            *result = arf_nrm;
+        }
 
     } else {
         status = CURFP_STATUS_INVALID_VALUE;
