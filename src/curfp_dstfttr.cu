@@ -16,7 +16,7 @@ static __global__ void k_dstfttr(
     double       * __restrict__ A,
     int n, int lda,
     int nisodd, int normaltransr, int lower,
-    int n1, int n2, int nk, int nt)
+    int n1, int n2, int nk, long nt)
 {
     int col = blockIdx.x * TX + threadIdx.x;
     int row = blockIdx.y * TY + threadIdx.y;
@@ -120,14 +120,14 @@ curfpStatus_t curfpDstfttr(curfpHandle_t    handle,
     if (n < 0 || lda < n) return CURFP_STATUS_INVALID_VALUE;
     if (n == 0) return CURFP_STATUS_SUCCESS;
 
-    if (n == 1) {
-        CURFP_CHECK_CUDA(cudaMemcpy(A, arf, sizeof(double),
-                                    cudaMemcpyDeviceToDevice));
-        return CURFP_STATUS_SUCCESS;
-    }
-
     cudaStream_t stream;
     CURFP_CHECK_CUBLAS(cublasGetStream(handle->cublas, &stream));
+
+    if (n == 1) {
+        CURFP_CHECK_CUDA(cudaMemcpyAsync(A, arf, sizeof(double),
+                                         cudaMemcpyDeviceToDevice, stream));
+        return CURFP_STATUS_SUCCESS;
+    }
 
     int nisodd       = n % 2;
     int normaltransr = (transr == CURFP_OP_N);
@@ -137,7 +137,7 @@ curfpStatus_t curfpDstfttr(curfpHandle_t    handle,
     if (lower) { n2 = n / 2; n1 = n - n2; }
     else       { n1 = n / 2; n2 = n - n1; }
     if (!nisodd) nk = n / 2;
-    int nt = n * (n + 1) / 2;
+    long nt = (long)n * (n + 1) / 2;   /* overflows int from n = 46341 */
 
     dim3 block(TX, TY);
     dim3 grid((n + TX - 1) / TX, (n + TY - 1) / TY);

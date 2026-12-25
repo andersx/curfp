@@ -211,8 +211,7 @@ curfpStatus_t curfpDlansf(curfpHandle_t    handle,
 
     curfpStatus_t status = CURFP_STATUS_SUCCESS;
     double       *d_work = NULL;
-    long long nt_ll = (long long)n * (n + 1) / 2;
-    int       nt    = (nt_ll <= INT_MAX) ? (int)nt_ll : -1;
+    const int64_t nt = (int64_t)n * (n + 1) / 2;   /* exceeds INT_MAX from n = 65536: use the _64 cuBLAS calls */
 
     cudaStream_t stream;
     if (cublasGetStream(cb, &stream) != CUBLAS_STATUS_SUCCESS)
@@ -243,9 +242,8 @@ curfpStatus_t curfpDlansf(curfpHandle_t    handle,
     } while (0)
 
     if (norm == CURFP_NORM_MAX) {
-        if (nt < 0) { status = CURFP_STATUS_INVALID_VALUE; goto cleanup; }
-        int idx = 0;
-        CHK_CB(cublasIdamax(cb, nt, arf, 1, &idx));
+        int64_t idx = 0;
+        CHK_CB(cublasIdamax_64(cb, nt, arf, 1, &idx));
         double val = 0.0;
         CHK_CU(cudaMemcpyAsync(&val, arf + (idx - 1), sizeof(double),
                                cudaMemcpyDeviceToHost, stream));
@@ -289,13 +287,11 @@ curfpStatus_t curfpDlansf(curfpHandle_t    handle,
         *result = val;
 
     } else if (norm == CURFP_NORM_FRO) {
-        if (nt < 0) { status = CURFP_STATUS_INVALID_VALUE; goto cleanup; }
-
         double arf_nrm   = 0.0;
         double diag1_nrm = 0.0;
         double diag2_nrm = 0.0;
 
-        CHK_CB(cublasDnrm2(cb, nt, arf, 1, &arf_nrm));
+        CHK_CB(cublasDnrm2_64(cb, nt, arf, 1, &arf_nrm));
 
         if (p.dim1 > 0)
             CHK_CB(cublasDnrm2(cb, p.dim1, arf + p.off1, p.lda1 + 1, &diag1_nrm));

@@ -296,10 +296,7 @@ curfpStatus_t curfpSlansf(curfpHandle_t    handle,
 
     curfpStatus_t status = CURFP_STATUS_SUCCESS;
     float        *d_work = NULL;
-    /* n*(n+1)/2 — use long long to avoid int overflow for large n.
-     * cublasSnrm2 / cublasIsamax take int n, so cap at INT_MAX; -1 means "too large". */
-    long long nt_ll = (long long)n * (n + 1) / 2;
-    int       nt    = (nt_ll <= INT_MAX) ? (int)nt_ll : -1;
+    const int64_t nt = (int64_t)n * (n + 1) / 2;   /* exceeds INT_MAX from n = 65536: use the _64 cuBLAS calls */
 
     cudaStream_t stream;
     if (cublasGetStream(cb, &stream) != CUBLAS_STATUS_SUCCESS)
@@ -333,9 +330,8 @@ curfpStatus_t curfpSlansf(curfpHandle_t    handle,
 
     if (norm == CURFP_NORM_MAX) {
         /* max(|A[i,j]|) — every element of arf is a unique A entry */
-        if (nt < 0) { status = CURFP_STATUS_INVALID_VALUE; goto cleanup; }
-        int idx = 0;
-        CHK_CB(cublasIsamax(cb, nt, arf, 1, &idx));
+        int64_t idx = 0;
+        CHK_CB(cublasIsamax_64(cb, nt, arf, 1, &idx));
         float val = 0.0f;
         CHK_CU(cudaMemcpyAsync(&val, arf + (idx - 1), sizeof(float),
                                cudaMemcpyDeviceToHost, stream));
@@ -399,14 +395,12 @@ curfpStatus_t curfpSlansf(curfpHandle_t    handle,
          * accumulation at large n.  cublasSdot on n*(n+1)/2 ~ 500M float32
          * elements loses all precision; cublasSnrm2 uses a stable algorithm.
          */
-        if (nt < 0) { status = CURFP_STATUS_INVALID_VALUE; goto cleanup; }
-
         float arf_nrm  = 0.0f;
         float diag1_nrm = 0.0f;
         float diag2_nrm = 0.0f;
 
         /* ||arf|| via stable cublasSnrm2 */
-        CHK_CB(cublasSnrm2(cb, nt, arf, 1, &arf_nrm));
+        CHK_CB(cublasSnrm2_64(cb, nt, arf, 1, &arf_nrm));
 
         /* ||diag(T1)|| — stride lda1+1 picks the diagonal elements */
         if (p.dim1 > 0)
