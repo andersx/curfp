@@ -72,10 +72,11 @@ extern "C" curfpStatus_t curfpDpftrsOz(curfpHandle_t handle, curfpOperation_t tr
                                        int nrhs, const double *A, double *B, int ldb, const curfpOzOpts_t *opts) {
     CURFP_CHECK_HANDLE(handle);
     if (n < 0 || nrhs < 0 || ldb < std::max(1, n)) return CURFP_STATUS_INVALID_VALUE;
-    if (n == 0 || nrhs == 0) return CURFP_STATUS_SUCCESS;
 
     curfpOzOpts_t oo;
-    oz_opts(handle, opts, &oo);
+    curfpStatus_t ost = oz_opts(handle, opts, &oo);
+    if (ost != CURFP_STATUS_SUCCESS) return ost;
+    if (n == 0 || nrhs == 0) return CURFP_STATUS_SUCCESS;
     if (nrhs < auto_min_rhs(oo, 128, 64))
         return oz_native(handle, oo, [&] { return curfpDpftrs(handle, transr, uplo, n, nrhs, A, B, ldb); });
     if (oo.inner_nb == 0) oo.inner_nb = 512;
@@ -102,10 +103,11 @@ extern "C" curfpStatus_t curfpDpftriOz(curfpHandle_t handle, curfpOperation_t tr
                                        double *arf, const curfpOzOpts_t *opts) {
     CURFP_CHECK_HANDLE(handle);
     if (n < 0) return CURFP_STATUS_INVALID_VALUE;
-    if (n == 0) return CURFP_STATUS_SUCCESS;
 
     curfpOzOpts_t oo;
-    oz_opts(handle, opts, &oo);
+    curfpStatus_t ost = oz_opts(handle, opts, &oo);
+    if (ost != CURFP_STATUS_SUCCESS) return ost;
+    if (n == 0) return CURFP_STATUS_SUCCESS;
     if (oo.inner_nb == 0) oo.inner_nb = n < 16384 ? 512 : 1024;
     if (oo.inner_nb < 0) return CURFP_STATUS_INVALID_VALUE;
     oo.trsm_mode = CURFP_OZ_TRSM_INVERSE;  // the tile inverses are part of the result

@@ -99,7 +99,10 @@ inline void oz_fail(const char *what, int code, int line) {
 #define OZ_CU(x)                                                                         \
     do {                                                                                 \
         cudaError_t e_ = (x);                                                            \
-        if (e_ != cudaSuccess) { oz_fail(cudaGetErrorString(e_), (int)e_, __LINE__); throw OzError{CURFP_STATUS_EXECUTION_FAILED}; } \
+        if (e_ != cudaSuccess) {                                                         \
+            oz_fail(cudaGetErrorString(e_), (int)e_, __LINE__);                          \
+            throw OzError{e_ == cudaErrorMemoryAllocation ? CURFP_STATUS_ALLOC_FAILED : CURFP_STATUS_EXECUTION_FAILED}; \
+        }                                                                                \
     } while (0)
 
 // ---------------------------------------------------------------------------
@@ -220,6 +223,21 @@ struct LtGemm {
                     OZ_CB(cublasLtMatmulDescSetAttribute(desc[a][b], CUBLASLT_MATMUL_DESC_EMULATION_DESCRIPTOR, &edesc, sizeof(edesc)));
             }
     }
+    // Must be called before d_bits is freed: the descriptors outlive the call and would otherwise
+    // keep writing bit counts to its address.
+    void detach_bits() {
+        if (!d_bits) return;
+        d_bits = nullptr;
+        if (!edesc) return;
+        int *none = nullptr;
+        bool ok = cublasLtEmulationDescSetAttribute(edesc, CUBLASLT_EMULATION_DESC_FIXEDPOINT_MANTISSA_BIT_COUNT_POINTER, &none,
+                                                    sizeof(none)) == CUBLAS_STATUS_SUCCESS;
+        for (int a = 0; a < 2; ++a)
+            for (int b = 0; b < 2; ++b)
+                ok = ok && cublasLtMatmulDescSetAttribute(desc[a][b], CUBLASLT_MATMUL_DESC_EMULATION_DESCRIPTOR, &edesc,
+                                                          sizeof(edesc)) == CUBLAS_STATUS_SUCCESS;
+        if (!ok) destroy_descs();  // rebuilt by the next configure()
+    }
     void destroy_descs() {
         for (int a = 0; a < 2; ++a)
             for (int b = 0; b < 2; ++b)
@@ -336,6 +354,11 @@ template <class T> T *ensure(OzBuf &b, size_t bytes, cudaStream_t s) {
     return (T *)b.p;
 }
 
+// Switch the plain cuBLAS / cuSOLVER routines of a handle to emulated FP64 with the precision and
+// strategy of this call. The caller's settings are put back by OzMathGuard.
+void set_blas_emulation(cublasHandle_t cb, const curfpOzOpts_t &o);
+void set_solver_emulation(cusolverDnHandle_t cs, const curfpOzOpts_t &o);
+
 // ---------------------------------------------------------------------------
 // Building blocks shared by all routines
 // ---------------------------------------------------------------------------
@@ -439,17 +462,7 @@ struct OzCore {
         prof.begin(cat, (double)c * c * k);
         cublasMath_t old;
         OZ_CB(cublasGetMathMode(cb, &old));
-        OZ_CB(cublasSetMathMode(cb, emu ? CUBLAS_FP64_EMULATED_FIXEDPOINT_MATH : CUBLAS_DEFAULT_MATH));
-        if (emu) {
-            OZ_CB(cublasSetEmulationStrategy(cb, o.eager ? CUBLAS_EMULATION_STRATEGY_EAGER : CUBLAS_EMULATION_STRATEGY_PERFORMANT));
-            if (o.mantissa_bits > 0) {
-                OZ_CB(cublasSetFixedPointEmulationMantissaControl(cb, CUDA_EMULATION_MANTISSA_CONTROL_FIXED));
-                OZ_CB(cublasSetFixedPointEmulationMaxMantissaBitCount(cb, o.mantissa_bits));
-            } else {
-                OZ_CB(cublasSetFixedPointEmulationMantissaControl(cb, CUDA_EMULATION_MANTISSA_CONTROL_DYNAMIC));
-                OZ_CB(cublasSetFixedPointEmulationMantissaBitOffset(cb, o.mantissa_bit_offset));
-            }
-        }
+        if (emu) set_blas_emulation(cb, o); else OZ_CB(cublasSetMathMode(cb, CUBLAS_DEFAULT_MATH));
         cublasStatus_t st = cublasDsyrk(cb, D.t ? CUBLAS_FILL_MODE_UPPER : CUBLAS_FILL_MODE_LOWER,
                                         A.t ? CUBLAS_OP_T : CUBLAS_OP_N, c, k, &alpha, A.p, A.ld, &beta, D.p, D.ld);
         cublasSetMathMode(cb, old);
@@ -480,7 +493,7 @@ struct OzCore {
         prof.begin(CURFP_OZ_T_TRSM, (double)m * c * c);
         cublasMath_t old;
         OZ_CB(cublasGetMathMode(cb, &old));
-        OZ_CB(cublasSetMathMode(cb, emu ? CUBLAS_FP64_EMULATED_FIXEDPOINT_MATH : CUBLAS_DEFAULT_MATH));
+        if (emu) set_blas_emulation(cb, o); else OZ_CB(cublasSetMathMode(cb, CUBLAS_DEFAULT_MATH));
         const double one = 1.0;
         cublasStatus_t st;
         cublasFillMode_t fill = Lp.t ? CUBLAS_FILL_MODE_UPPER : CUBLAS_FILL_MODE_LOWER;
@@ -639,13 +652,17 @@ struct OzMathGuard {
     cudaEmulationMantissaControl ctl;
     int                          maxbits = 0, off = 0;
     cusolverMathMode_t           sm;
+    cudaEmulationStrategy_t      sstrat;
+    cudaEmulationMantissaControl_t sctl;
+    int                          smaxbits = 0, soff = 0;
     OzMathGuard(cublasHandle_t cb_, cusolverDnHandle_t cs_);
     ~OzMathGuard();
 };
 
 void oz_start(OzCore &z, OzCache *cache, int n, size_t scratch, size_t *wsb_out);
 void oz_stats(OzCore &z, size_t wsb, size_t scratch);
-void oz_opts(curfpHandle_t handle, const curfpOzOpts_t *opts, curfpOzOpts_t *out);  // defaults + handle-wide bits
+// Defaults, handle-wide bits, zeroed statistics; INVALID_VALUE for an unknown mode
+curfpStatus_t oz_opts(curfpHandle_t handle, const curfpOzOpts_t *opts, curfpOzOpts_t *out);
 
 struct OzPool {  // keep lent-out workspace memory in the pool while we run; restore the policy after
     cudaMemPool_t pool = nullptr;
@@ -658,7 +675,6 @@ struct OzPool {  // keep lent-out workspace memory in the pool while we run; res
 template <class Z, class Setup, class Work, class Done>
 curfpStatus_t oz_run(curfpHandle_t handle, const curfpOzOpts_t &opts, int n, Setup setup, Work work, Done done) {
     auto wall0 = std::chrono::steady_clock::now();
-    if (opts.stats) memset(opts.stats, 0, sizeof(*opts.stats));
     OzCache      *cache = nullptr;
     curfpStatus_t st    = oz_cache_get(handle, &cache);
     if (st != CURFP_STATUS_SUCCESS) return st;
@@ -686,10 +702,12 @@ curfpStatus_t oz_run(curfpHandle_t handle, const curfpOzOpts_t &opts, int n, Set
             if (z.o.stats) oz_stats(z, wsb, scratch);
         } catch (OzError &e) {
             st = e.st;
+            // CUDA keeps the error until it is read; the launch check of a later call would report it
+            cudaGetLastError();
         }
         cudaStreamSynchronize(cache->side);
         cusolverDnSetStream(z.cs, z.cs_stream);
-        if (z.lt.d_bits) { cudaFreeAsync(z.lt.d_bits, z.s); z.lt.d_bits = nullptr; }
+        if (int *bits = z.lt.d_bits) { z.lt.detach_bits(); cudaFreeAsync(bits, z.s); }
         cudaStreamSynchronize(z.s);
         if (st != CURFP_STATUS_SUCCESS) {  // do not keep state from a failed call
             delete cache;
@@ -712,12 +730,12 @@ inline int auto_min_rhs(const curfpOzOpts_t &o, int automatic, int fixed) {
 template <class F>
 curfpStatus_t oz_native(curfpHandle_t handle, const curfpOzOpts_t &o, F f) {
     auto wall0 = std::chrono::steady_clock::now();
-    if (o.stats) memset(o.stats, 0, sizeof(*o.stats));
     curfpStatus_t st;
     try {
         OzMathGuard guard(handle->cublas, handle->cusolver);
         st = f();
     } catch (OzError &e) {
+        cudaGetLastError();
         return e.st;
     }
     cudaStream_t s;

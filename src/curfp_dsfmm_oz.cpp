@@ -51,10 +51,11 @@ extern "C" curfpStatus_t curfpDsfmmOz(curfpHandle_t handle, curfpOperation_t tra
     CURFP_CHECK_HANDLE(handle);
     if (m < 0 || n < 0 || !alpha || !beta) return CURFP_STATUS_INVALID_VALUE;
     if (std::min(ldb, ldc) < std::max(1, m)) return CURFP_STATUS_INVALID_VALUE;
-    if (m == 0 || n == 0) return CURFP_STATUS_SUCCESS;
 
     curfpOzOpts_t oo;
-    oz_opts(handle, opts, &oo);
+    curfpStatus_t ost = oz_opts(handle, opts, &oo);
+    if (ost != CURFP_STATUS_SUCCESS) return ost;
+    if (m == 0 || n == 0) return CURFP_STATUS_SUCCESS;
     if (oo.outer_nb <= 0) return CURFP_STATUS_INVALID_VALUE;
     const bool left = (side == CURFP_SIDE_LEFT);
     const int  na = left ? m : n, nrhs = left ? n : m;

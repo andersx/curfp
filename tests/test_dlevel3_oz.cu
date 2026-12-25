@@ -362,6 +362,111 @@ static void test_api(curfpHandle_t h) {
   runs += 8;
 }
 
+// Options, statistics and clean-up between calls that share a handle
+static void test_options(curfpHandle_t h) {
+  const int n = 1200, k = 1200;
+  const double one = 1, zero = 0, two = 2;
+  const auto N = CURFP_OP_N; const auto Lo = CURFP_FILL_MODE_LOWER;
+  Vec a0((size_t)n * k), A = spd(vars[0], n, 1);
+  for (size_t i = 0; i < a0.size(); ++i) a0[i] = sin((double)i);
+  Buf dA(a0), C(tri(n));
+  curfpOzOpts_t o; curfpOzStats_t s;
+
+  // A call with statistics must not leave a pointer behind that later calls write to: fill the
+  // memory freed by it with a pattern, and look for changes after a call without statistics
+  curfpOzOptsDefault(&o); o.stats = &s;
+  OK(curfpDsfrkOz(h, N, Lo, N, n, k, &one, dA.p(), n, &zero, C.p(), &o));
+  EXPECT(s.emu_bits_max > 0, "no emulated GEMM");
+  const int words = 1 << 16;  // size of the freed buffer
+  std::vector<int*> bufs(128);
+  for (int*& b : bufs) { CK(cudaMallocAsync((void**)&b, 4 * words, (cudaStream_t)0)); CK(cudaMemsetAsync(b, 0x5a, 4 * words, (cudaStream_t)0)); }
+  curfpOzOptsDefault(&o);
+  OK(curfpDsfrkOz(h, N, Lo, N, n, k, &one, dA.p(), n, &zero, C.p(), &o));
+  int changed = 0;
+  std::vector<int> v(words);
+  for (int* b : bufs) {
+    CK(cudaMemcpy(v.data(), b, 4 * words, cudaMemcpyDeviceToHost));
+    for (int x : v) changed += x != 0x5a5a5a5a;
+    CK(cudaFreeAsync(b, (cudaStream_t)0));
+  }
+  EXPECT(changed == 0, "a call without statistics overwrote %d words of foreign memory", changed);
+
+  // Nothing to add: C is only scaled, and the statistics are still filled in
+  for (int rank2 = 0; rank2 < 2; ++rank2) for (int kk : {0, k}) {
+    Vec c0 = tri(n);
+    Buf X(c0);
+    memset(&s, 0x7f, sizeof(s));
+    curfpOzOptsDefault(&o); o.stats = &s;
+    const double al = kk ? 0.0 : 1.0;
+    if (rank2) OK(curfpDsfr2kOz(h, N, Lo, N, n, kk, &al, dA.p(), n, dA.p(), n, &two, X.p(), &o));
+    else       OK(curfpDsfrkOz(h, N, Lo, N, n, kk, &al, dA.p(), n, &two, X.p(), &o));
+    for (double& x : c0) x *= 2;
+    EXPECT(X.get("scaled") == c0, "k=%d alpha=%g: C not scaled", kk, al);
+    EXPECT(s.calls[0] == 0 && s.total_seconds > 0 && s.total_seconds < 10, "k=%d: statistics not set", kk);
+  }
+
+  // Unknown modes and too large a workspace have their own error codes
+  int info = 0;
+  Buf M(A);
+  for (int bad : {-1, 5}) {
+    curfpOzOptsDefault(&o); o.trsm_mode = bad;
+    EXPECT(curfpDpftrfOz(h, N, Lo, n, M.p(), &info, &o) == CURFP_STATUS_INVALID_VALUE, "trsm_mode %d accepted", bad);
+    curfpOzOptsDefault(&o); o.diag_mode = bad;
+    EXPECT(curfpDpftrfOz(h, N, Lo, n, M.p(), &info, &o) == CURFP_STATUS_INVALID_VALUE, "diag_mode %d accepted", bad);
+  }
+  curfpOzOptsDefault(&o); o.workspace_bytes = (size_t)1 << 42;
+  EXPECT(curfpDpftrfOz(h, N, Lo, n, M.p(), &info, &o) == CURFP_STATUS_ALLOC_FAILED, "4 TiB workspace");
+
+  // Each path uses the precision of the call, not what the handle was left with, and puts it back
+  Buf R(A);
+  OK(curfpDpftrf(h, N, Lo, n, R.p(), &info));
+  Vec ref = R.get("native");
+  auto err = [&](curfpOzOpts_t& op) {
+    Buf X(A);
+    OK(curfpDpftrfOz(h, N, Lo, n, X.p(), &info, &op));
+    Vec x = X.get("L");
+    double d = 0, m = 0;
+    for (size_t i = 0; i < x.size(); ++i) { d = std::max(d, fabs(x[i] - ref[i])); m = std::max(m, fabs(ref[i])); }
+    return d / m;
+  };
+  OK(curfpSetEmulationMode(h, 1, 0, 24));
+  auto state = [&] {
+    cublasMath_t m; cublasEmulationStrategy_t e; cudaEmulationMantissaControl c; int b = 0, f = 0;
+    cusolverMathMode_t sm; cudaEmulationStrategy_t se; cudaEmulationMantissaControl_t sc; int sb = 0;
+    OK(cublasGetMathMode(h->cublas, &m)); OK(cublasGetEmulationStrategy(h->cublas, &e));
+    OK(cublasGetFixedPointEmulationMantissaControl(h->cublas, &c));
+    OK(cublasGetFixedPointEmulationMaxMantissaBitCount(h->cublas, &b));
+    OK(cublasGetFixedPointEmulationMantissaBitOffset(h->cublas, &f));
+    OK(cusolverDnGetMathMode(h->cusolver, &sm)); OK(cusolverDnGetEmulationStrategy(h->cusolver, &se));
+    OK(cusolverDnGetFixedPointEmulationMantissaControl(h->cusolver, &sc));
+    OK(cusolverDnGetFixedPointEmulationMaxMantissaBitCount(h->cusolver, &sb));
+    return std::vector<int>{(int)m, (int)e, (int)c, b, f, (int)sm, (int)se, (int)sc, sb};
+  };
+  const std::vector<int> before = state();
+  for (int path = 0; path < 3; ++path) {  // 0: default, 1: emulated DTRSM, 2: the original routine
+    curfpOzOptsDefault(&o);
+    if (path == 1) { o.trsm_mode = CURFP_OZ_TRSM_EMU; o.diag_mode = CURFP_OZ_DIAG_GEMM_TRI; }
+    if (path == 2) o.small_n = n + 1;
+    o.mantissa_bits = 0;
+    double e0 = err(o);
+    o.mantissa_bits = 24;
+    double e24 = err(o);
+    printf("options: path %d, error against native: automatic %.1e, 24 bits %.1e\n", path, e0, e24);
+    EXPECT(e0 < 1e-14, "path %d does not use automatic precision", path);
+    EXPECT(e24 > 1e-13, "path %d ignores mantissa_bits", path);
+    EXPECT(state() == before, "path %d changed the handle's emulation settings", path);
+  }
+  OK(curfpSetEmulationMode(h, 0, 0, 0));
+
+  size_t bytes = 0;
+  OK(curfpOzGetCacheSize(h, &bytes));
+  EXPECT(bytes >= (size_t)1 << 30, "cache size %zu", bytes);
+  OK(curfpOzReleaseCache(h));
+  OK(curfpOzGetCacheSize(h, &bytes));
+  EXPECT(bytes == 0, "cache size after release %zu", bytes);
+  runs += 12;
+}
+
 int main(int argc, char** argv) {
   std::string what = argc > 1 ? argv[1] : "all";
   bool quick = argc > 2 || what == "quick";
@@ -376,6 +481,7 @@ int main(int argc, char** argv) {
   if (all || what == "pftri") test_pftri(h, quick);
   if (all || what == "pftrf") test_pftrf(h, quick);
   if (all || what == "api") test_api(h);
+  if (all || what == "options") test_options(h);
   curfpDestroy(h);
   if (worst_fixed > 0) printf("fixed 55-bit on badly scaled data (not enforced): worst error %.2e\n", worst_fixed);
   printf("%s: %d runs, worst error %.2e, %s (%d failures)\n", what.c_str(), runs, worst, fails || !runs ? "TESTS FAILED" : "ALL TESTS PASSED", fails);

@@ -133,6 +133,10 @@ OzMathGuard::OzMathGuard(cublasHandle_t cb_, cusolverDnHandle_t cs_) : cb(cb_), 
     OZ_CB(cublasGetFixedPointEmulationMaxMantissaBitCount(cb, &maxbits));
     OZ_CB(cublasGetFixedPointEmulationMantissaBitOffset(cb, &off));
     OZ_CS(cusolverDnGetMathMode(cs, &sm));
+    OZ_CS(cusolverDnGetEmulationStrategy(cs, &sstrat));
+    OZ_CS(cusolverDnGetFixedPointEmulationMantissaControl(cs, &sctl));
+    OZ_CS(cusolverDnGetFixedPointEmulationMaxMantissaBitCount(cs, &smaxbits));
+    OZ_CS(cusolverDnGetFixedPointEmulationMantissaBitOffset(cs, &soff));
     OZ_CB(cublasSetMathMode(cb, CUBLAS_DEFAULT_MATH));
     OZ_CS(cusolverDnSetMathMode(cs, CUSOLVER_DEFAULT_MATH));
 }
@@ -143,6 +147,29 @@ OzMathGuard::~OzMathGuard() {
     cublasSetFixedPointEmulationMaxMantissaBitCount(cb, maxbits);
     cublasSetFixedPointEmulationMantissaBitOffset(cb, off);
     cusolverDnSetMathMode(cs, sm);
+    cusolverDnSetEmulationStrategy(cs, sstrat);
+    cusolverDnSetFixedPointEmulationMantissaControl(cs, sctl);
+    cusolverDnSetFixedPointEmulationMaxMantissaBitCount(cs, smaxbits);
+    cusolverDnSetFixedPointEmulationMantissaBitOffset(cs, soff);
+}
+
+void set_blas_emulation(cublasHandle_t cb, const curfpOzOpts_t &o) {
+    const bool fixed = o.mantissa_bits > 0;
+    OZ_CB(cublasSetMathMode(cb, CUBLAS_FP64_EMULATED_FIXEDPOINT_MATH));
+    OZ_CB(cublasSetEmulationStrategy(cb, o.eager ? CUBLAS_EMULATION_STRATEGY_EAGER : CUBLAS_EMULATION_STRATEGY_PERFORMANT));
+    OZ_CB(cublasSetFixedPointEmulationMantissaControl(cb, fixed ? CUDA_EMULATION_MANTISSA_CONTROL_FIXED
+                                                                : CUDA_EMULATION_MANTISSA_CONTROL_DYNAMIC));
+    if (fixed) OZ_CB(cublasSetFixedPointEmulationMaxMantissaBitCount(cb, o.mantissa_bits));
+    else       OZ_CB(cublasSetFixedPointEmulationMantissaBitOffset(cb, o.mantissa_bit_offset));
+}
+void set_solver_emulation(cusolverDnHandle_t cs, const curfpOzOpts_t &o) {
+    const bool fixed = o.mantissa_bits > 0;
+    OZ_CS(cusolverDnSetMathMode(cs, CUSOLVER_FP64_EMULATED_FIXEDPOINT_MATH));
+    OZ_CS(cusolverDnSetEmulationStrategy(cs, o.eager ? CUDA_EMULATION_STRATEGY_EAGER : CUDA_EMULATION_STRATEGY_PERFORMANT));
+    OZ_CS(cusolverDnSetFixedPointEmulationMantissaControl(cs, fixed ? CUDA_EMULATION_MANTISSA_CONTROL_FIXED
+                                                                    : CUDA_EMULATION_MANTISSA_CONTROL_DYNAMIC));
+    if (fixed) OZ_CS(cusolverDnSetFixedPointEmulationMaxMantissaBitCount(cs, o.mantissa_bits));
+    else       OZ_CS(cusolverDnSetFixedPointEmulationMantissaBitOffset(cs, o.mantissa_bit_offset));
 }
 
 void OzPool::raise(int dev) {
@@ -217,9 +244,14 @@ void oz_stats(OzCore &z, size_t wsb, size_t scratch) {
     if (S->emu_bits_max < 0) S->emu_bits_min = S->emu_bits_max = 0;
 }
 
-void oz_opts(curfpHandle_t handle, const curfpOzOpts_t *opts, curfpOzOpts_t *out) {
+curfpStatus_t oz_opts(curfpHandle_t handle, const curfpOzOpts_t *opts, curfpOzOpts_t *out) {
     if (opts) *out = *opts; else curfpOzOptsDefault(out);
     if (out->mantissa_bits < 0) out->mantissa_bits = handle->oz_mantissa_bits;
+    if (out->stats) memset(out->stats, 0, sizeof(*out->stats));
+    if (out->diag_mode < CURFP_OZ_DIAG_SYRK_EMU || out->diag_mode > CURFP_OZ_DIAG_RECURSIVE ||
+        out->trsm_mode < CURFP_OZ_TRSM_NATIVE || out->trsm_mode > CURFP_OZ_TRSM_FUSED)
+        return CURFP_STATUS_INVALID_VALUE;
+    return CURFP_STATUS_SUCCESS;
 }
 
 }  // namespace curfp_oz
@@ -256,6 +288,17 @@ extern "C" curfpStatus_t curfpOzReleaseCache(curfpHandle_t handle) {
     CURFP_CHECK_HANDLE(handle);
     curfp_oz_cache_free(handle->oz_cache);
     handle->oz_cache = nullptr;
+    return CURFP_STATUS_SUCCESS;
+}
+
+extern "C" curfpStatus_t curfpOzGetCacheSize(curfpHandle_t handle, size_t *bytes) {
+    CURFP_CHECK_HANDLE(handle);
+    if (!bytes) return CURFP_STATUS_INVALID_VALUE;
+    *bytes = 0;
+    if (curfp_oz::OzCache *c = (curfp_oz::OzCache *)handle->oz_cache) {
+        if (c->lt.ws) *bytes += c->lt.wsb;
+        for (curfp_oz::OzBuf *b : c->bufs()) *bytes += b->n;
+    }
     return CURFP_STATUS_SUCCESS;
 }
 

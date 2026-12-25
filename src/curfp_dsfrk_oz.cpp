@@ -63,11 +63,12 @@ extern "C" curfpStatus_t curfpDsfrkOz(curfpHandle_t handle, curfpOperation_t tra
     CURFP_CHECK_HANDLE(handle);
     if (n < 0 || k < 0 || !alpha || !beta) return CURFP_STATUS_INVALID_VALUE;
     if (lda < std::max(1, trans == CURFP_OP_N ? n : k)) return CURFP_STATUS_INVALID_VALUE;
-    if (n == 0) return CURFP_STATUS_SUCCESS;
-    if (*alpha == 0.0 || k == 0) return scale_rfp(handle, n, *beta, C);
 
     curfpOzOpts_t oo;
-    oz_opts(handle, opts, &oo);
+    curfpStatus_t ost = oz_opts(handle, opts, &oo);
+    if (ost != CURFP_STATUS_SUCCESS) return ost;
+    if (n == 0) return CURFP_STATUS_SUCCESS;
+    if (*alpha == 0.0 || k == 0) return oz_native(handle, oo, [&] { return scale_rfp(handle, n, *beta, C); });
     if (oo.outer_nb <= 0) return CURFP_STATUS_INVALID_VALUE;
     View Av{const_cast<double *>(A), lda, n, k, trans != CURFP_OP_N};
     return oz_run<OzRank>(
@@ -89,11 +90,12 @@ extern "C" curfpStatus_t curfpDsfr2kOz(curfpHandle_t handle, curfpOperation_t tr
     CURFP_CHECK_HANDLE(handle);
     if (n < 0 || k < 0 || !alpha || !beta) return CURFP_STATUS_INVALID_VALUE;
     if (std::min(lda, ldb) < std::max(1, trans == CURFP_OP_N ? n : k)) return CURFP_STATUS_INVALID_VALUE;
-    if (n == 0) return CURFP_STATUS_SUCCESS;
-    if (*alpha == 0.0 || k == 0) return scale_rfp(handle, n, *beta, C);
 
     curfpOzOpts_t oo;
-    oz_opts(handle, opts, &oo);
+    curfpStatus_t ost = oz_opts(handle, opts, &oo);
+    if (ost != CURFP_STATUS_SUCCESS) return ost;
+    if (n == 0) return CURFP_STATUS_SUCCESS;
+    if (*alpha == 0.0 || k == 0) return oz_native(handle, oo, [&] { return scale_rfp(handle, n, *beta, C); });
     if (oo.outer_nb <= 0) return CURFP_STATUS_INVALID_VALUE;
     bool t = trans != CURFP_OP_N;
     View Av{const_cast<double *>(A), lda, n, k, t}, Bv{const_cast<double *>(B), ldb, n, k, t};

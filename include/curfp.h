@@ -517,6 +517,8 @@ curfpStatus_t curfpGetCublasVersion(curfpHandle_t handle, int *version);
  * (1-2 GiB) and scratch buffers in the handle between calls. This frees them; curfpDestroy also
  * does. All of them return only when the GPU work is finished. */
 curfpStatus_t curfpOzReleaseCache(curfpHandle_t handle);
+/* Device memory currently kept that way, in bytes. */
+curfpStatus_t curfpOzGetCacheSize(curfpHandle_t handle, size_t *bytes);
 
 curfpStatus_t curfpDpftrfOz(
     curfpHandle_t        handle,

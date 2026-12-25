@@ -250,32 +250,18 @@ extern "C" curfpStatus_t curfpDpftrfOz(curfpHandle_t handle, curfpOperation_t tr
     CURFP_CHECK_HANDLE(handle);
     if (n < 0 || !info) return CURFP_STATUS_INVALID_VALUE;
     *info = 0;
-    if (n == 0) return CURFP_STATUS_SUCCESS;
 
     curfpOzOpts_t oo;
-    oz_opts(handle, opts, &oo);
+    curfpStatus_t ost = oz_opts(handle, opts, &oo);
+    if (ost != CURFP_STATUS_SUCCESS) return ost;
+    if (n == 0) return CURFP_STATUS_SUCCESS;
 
     // ---- small n: the original routine with cuBLAS/cuSOLVER emulation switched on is faster ----
     if (n < oo.small_n) {
-        auto wall0 = std::chrono::steady_clock::now();
-        if (oo.stats) memset(oo.stats, 0, sizeof(*oo.stats));
-        cublasMath_t bm; cusolverMathMode_t smode;
-        CURFP_CHECK_CUBLAS(cublasGetMathMode(handle->cublas, &bm));
-        CURFP_CHECK_CUSOLVER(cusolverDnGetMathMode(handle->cusolver, &smode));
-        bool emu = oo.emulate != 0;
-        if (emu) {
-            CURFP_CHECK_CUBLAS(cublasSetMathMode(handle->cublas, CUBLAS_FP64_EMULATED_FIXEDPOINT_MATH));
-            CURFP_CHECK_CUBLAS(cublasSetEmulationStrategy(handle->cublas, oo.eager ? CUBLAS_EMULATION_STRATEGY_EAGER
-                                                                                    : CUBLAS_EMULATION_STRATEGY_PERFORMANT));
-            CURFP_CHECK_CUSOLVER(cusolverDnSetMathMode(handle->cusolver, CUSOLVER_FP64_EMULATED_FIXEDPOINT_MATH));
-            CURFP_CHECK_CUSOLVER(cusolverDnSetEmulationStrategy(handle->cusolver, oo.eager ? CUDA_EMULATION_STRATEGY_EAGER
-                                                                                            : CUDA_EMULATION_STRATEGY_PERFORMANT));
-        }
-        curfpStatus_t r = curfpDpftrf(handle, transr, uplo, n, A, info);
-        cublasSetMathMode(handle->cublas, bm);
-        cusolverDnSetMathMode(handle->cusolver, smode);
-        if (oo.stats) oo.stats->total_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall0).count();
-        return r;
+        return oz_native(handle, oo, [&] {
+            if (oo.emulate) { set_blas_emulation(handle->cublas, oo); set_solver_emulation(handle->cusolver, oo); }
+            return curfpDpftrf(handle, transr, uplo, n, A, info);
+        });
     }
 
     // Panel width: measured on an RTX 5070 Ti, 512 is 4-7% faster up to n = 12288 (less native
