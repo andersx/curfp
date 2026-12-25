@@ -65,6 +65,11 @@ curfpStatus_t curfpDestroy(curfpHandle_t handle);
 curfpStatus_t curfpSetStream(curfpHandle_t handle, cudaStream_t stream);
 curfpStatus_t curfpGetStream(curfpHandle_t handle, cudaStream_t *stream);
 
+/* Enable/disable Ozaki-style FP64 fixed-point emulation on the handle's internal
+ * cuBLAS and cuSOLVER handles (used by curfpDsfmm, curfpDsfrk, curfpDpftrs, etc.).
+ * mantissa_bits == 0 selects dynamic precision; > 0 selects fixed mantissa bit count. */
+curfpStatus_t curfpSetEmulationMode(curfpHandle_t handle, int enable, int eager, int mantissa_bits);
+
 /* ---------------------------------------------------------------------------
  * curfpSsfrk — Symmetric Rank-K update in RFP format (single precision)
  *
@@ -379,6 +384,182 @@ curfpStatus_t curfpDpftrf(
     double          *A,
     int             *info
 );
+
+/* ---------------------------------------------------------------------------
+ * curfpDpftrfOz — double-blocked left-looking RFP Cholesky with Ozaki (FP64
+ * fixed-point) emulated GEMMs.
+ *
+ * Same input/output contract as curfpDpftrf (any transr/uplo, in-place, the
+ * opposite RFP triangle is never written and nothing is unpacked to dense).
+ * Large updates run as emulated DGEMMs (cuBLASLt, CUBLAS_COMPUTE_64F_EMULATED_
+ * FIXEDPOINT with dynamic mantissa control; Ozaki-II when cuBLAS >= 13.7 picks
+ * it). Diagonal POTRF and small TRSM leaves stay in native FP64.
+ * Pass opts = NULL for defaults.
+ * ---------------------------------------------------------------------------*/
+typedef enum {
+    CURFP_OZ_DIAG_SYRK_EMU    = 0,  /* cublasDsyrk, FP64-emulated math mode          */
+    CURFP_OZ_DIAG_GEMM_TRI    = 1,  /* emulated GEMM into scratch + lower-tri add    */
+    CURFP_OZ_DIAG_SYRK_NATIVE = 2,  /* cublasDsyrk, native FP64                       */
+    CURFP_OZ_DIAG_TILED       = 3,  /* off-diag tiles by emulated GEMM in place,
+                                       diag tiles by GEMM_TRI (tile = diag_tile)      */
+    CURFP_OZ_DIAG_RECURSIVE   = 4   /* recursive halving: off-diag half by emulated
+                                       GEMM in place, leaves (<= diag_tile) GEMM_TRI   */
+} curfpOzDiagMode_t;
+
+typedef enum {
+    CURFP_OZ_TRSM_NATIVE    = 0,  /* cublasDtrsm, native FP64                         */
+    CURFP_OZ_TRSM_RECURSIVE = 1,  /* recursive split: emulated GEMM + native leaves   */
+    CURFP_OZ_TRSM_INVERSE   = 2,  /* native TRTRI of diag block + emulated GEMM       */
+    CURFP_OZ_TRSM_EMU       = 3,  /* cublasDtrsm in FP64-emulated math mode           */
+    CURFP_OZ_TRSM_FUSED     = 4   /* INVERSE, fused with the inner panel update:
+                                     X = [L_prev | A_P] * [-W L_P,prev | W]^T in one
+                                     emulated GEMM (W = L_PP^-1), out of place         */
+} curfpOzTrsmMode_t;
+
+/* Routine categories for per-routine timing. */
+enum {
+    CURFP_OZ_T_GEMM_OUTER = 0,  /* outer left-looking update, off-diagonal part      */
+    CURFP_OZ_T_DIAG_OUTER,      /* outer update of the diagonal block                */
+    CURFP_OZ_T_GEMM_INNER,      /* inner panel update, off-diagonal part             */
+    CURFP_OZ_T_DIAG_INNER,      /* inner panel update of the diagonal block          */
+    CURFP_OZ_T_POTRF,           /* native DPOTRF on diagonal panels                  */
+    CURFP_OZ_T_TRSM_GEMM,       /* GEMMs inside the TRSM decomposition               */
+    CURFP_OZ_T_TRSM,            /* triangular solves (native leaves / full TRSM)     */
+    CURFP_OZ_T_TRTRI,           /* native TRTRI (inverse TRSM mode)                  */
+    CURFP_OZ_T_AUX,             /* copies / triangular adds                          */
+    CURFP_OZ_T_COUNT
+};
+
+typedef struct {
+    double seconds[CURFP_OZ_T_COUNT];  /* GPU time per category (CUDA events)       */
+    double flops[CURFP_OZ_T_COUNT];    /* useful flops per category                 */
+    int    calls[CURFP_OZ_T_COUNT];
+    int    emu_fallbacks;              /* cuBLASLt GEMMs that reported native FP64  */
+    int    gemm_splits;                /* GEMMs split because no emulated algorithm
+                                          fit the workspace for their shape          */
+    int    emu_slow_calls;             /* large emulated calls (>= 40 GFLOP) that ran
+                                          below 1 TFLOPS, i.e. likely native fallback */
+    int    emu_bits_min, emu_bits_max; /* mantissa bits chosen by dynamic control   */
+    double emu_bits_avg[CURFP_OZ_T_COUNT]; /* flop-weighted mean bits per category  */
+    double total_seconds;              /* wall time of the whole call               */
+    size_t workspace_bytes;            /* emulation workspace actually allocated    */
+    size_t scratch_bytes;              /* other temporary device memory             */
+} curfpOzStats_t;
+
+typedef struct {
+    int    outer_nb;          /* outer block size k (default 4096)                     */
+    int    inner_nb;          /* inner panel size b; 0 = auto (default): 512 for
+                                 n <= 12288, else 1024                                */
+    int    diag_mode;         /* curfpOzDiagMode_t (default SYRK_EMU)                  */
+    int    diag_tile;         /* tile size for CURFP_OZ_DIAG_TILED (default 1024)     */
+    int    trsm_mode;         /* curfpOzTrsmMode_t (default INVERSE)                   */
+    int    trsm_leaf;         /* leaf size for recursive TRSM (default 256)            */
+    int    inner_right;       /* inner level: 1 = right-looking (update the rest of the
+                                 outer block after each panel; wide GEMMs, default),
+                                 0 = left-looking (OSLA-style); FUSED needs 0          */
+    int    emulate;           /* 1: emulated GEMMs (default), 0: native FP64           */
+    int    eager;             /* 1: CUBLAS_EMULATION_STRATEGY_EAGER (default),
+                                 0: PERFORMANT (library decides per call)             */
+    size_t workspace_bytes;   /* cuBLASLt emulation workspace; 0 = auto (default):
+                                 1 GiB for n <= 16384, else 2 GiB, or derived from
+                                 mem_budget_bytes; always limited to free memory, and
+                                 ALLOC_FAILED if less than 128 MiB is left for
+                                 n >= 1024. GEMMs that do not fit are split.          */
+    size_t mem_budget_bytes;  /* if nonzero and workspace_bytes == 0: target for all
+                                 device memory beyond the matrix (workspace + scratch);
+                                 the workspace is clamped to [1 GiB, 4 GiB]           */
+    int    gemm_chunk_m;      /* split emulated GEMMs into balanced row chunks of at
+                                 most this many rows; -1 = auto (default: 8192 when the
+                                 workspace is under 2 GiB and n > 16384, else none),
+                                 0 = no split                                         */
+    int    gemm_chunk_k;      /* ... and inner-dimension chunks; -1 = auto (4096 under
+                                 the same condition), 0 = no split                    */
+    int    lookahead;         /* 1: factor the next panel's diagonal tile (native
+                                 POTRF + TRTRI) on a second stream while the emulated
+                                 update of the rest of the block runs; needs
+                                 inner_right = 1 and trsm_mode = INVERSE. Default 0:
+                                 measured 1-4% slower on an RTX 5070 Ti, because the
+                                 emulated GEMMs already occupy the whole GPU          */
+    int    small_n;           /* n < small_n: call the original curfpDpftrf with
+                                 cuBLAS/cuSOLVER FP64 emulation switched on instead.
+                                 Default 0 (off): this routine is faster at every n
+                                 measured (2048 and up)                               */
+    int    mantissa_bits;     /* 0: automatic precision, cuBLAS picks the bits per call;
+                                 > 0: fixed precision with this many mantissa bits
+                                 (faster, but accuracy depends on the data);
+                                 -1 (default): the value set on the handle with
+                                 curfpOzSetMantissaBits, which starts at 0            */
+    int    mantissa_bit_offset; /* dynamic precision only: bias added to the bits cuBLAS
+                                 picks (negative = faster, less accurate; default 0)  */
+    int    syrk_chunk_k;      /* emulated DSYRK is issued in inner-dimension chunks of
+                                 at most this size, which bounds the workspace cuBLAS
+                                 takes for it (default 4096; 0 = no split)            */
+    int    min_rhs;           /* curfpDpftrsOz and curfpDsfmmOz: with fewer right-hand
+                                 sides than this, call the native routine instead;
+                                 -1 = auto (default): 128 for the solve and 96 for the
+                                 product, or 64 and 48 with fixed precision up to 63
+                                 bits; 0 = never                                      */
+    curfpOzStats_t *stats;    /* optional: per-routine timing (adds events)           */
+} curfpOzOpts_t;
+
+void curfpOzOptsDefault(curfpOzOpts_t *opts);
+
+/* Default precision of all curfpD*Oz calls on this handle: 0 = automatic, > 0 = fixed mantissa
+ * bits. A call overrides it through curfpOzOpts_t.mantissa_bits. */
+curfpStatus_t curfpOzSetMantissaBits(curfpHandle_t handle, int bits);
+curfpStatus_t curfpOzGetMantissaBits(curfpHandle_t handle, int *bits);
+
+/* Version of the cuBLAS library loaded at run time, e.g. 131100 for 13.11.0. Ozaki-II needs
+ * 130700 (CUDA 13.4) or later; older versions emulate with the slower Ozaki-I. */
+curfpStatus_t curfpGetCublasVersion(curfpHandle_t handle, int *version);
+
+/* The curfpD*Oz routines keep their cuBLASLt handle, algorithm choices, emulation workspace
+ * (1-2 GiB) and scratch buffers in the handle between calls. This frees them; curfpDestroy also
+ * does. All of them return only when the GPU work is finished. */
+curfpStatus_t curfpOzReleaseCache(curfpHandle_t handle);
+/* Device memory currently kept that way, in bytes. */
+curfpStatus_t curfpOzGetCacheSize(curfpHandle_t handle, size_t *bytes);
+
+curfpStatus_t curfpDpftrfOz(
+    curfpHandle_t        handle,
+    curfpOperation_t     transr,
+    curfpFillMode_t      uplo,
+    int                  n,
+    double              *A,
+    int                 *info,
+    const curfpOzOpts_t *opts
+);
+
+/* ---------------------------------------------------------------------------
+ * FP64-emulated versions of the other Level-3 routines. Same arguments and results as the
+ * routine without the suffix, plus the options above (NULL = defaults). Of the options they use
+ * emulate, eager, mantissa_bits, mantissa_bit_offset, workspace_bytes, mem_budget_bytes,
+ * gemm_chunk_m/k, syrk_chunk_k and stats; the rank updates and the symmetric product use outer_nb
+ * as their diagonal tile size, the solve and the inverse use inner_nb for theirs, and the solve uses trsm_mode (NATIVE: native DTRSM on the diagonal tiles instead of
+ * their inverses). Statistics use the categories GEMM_OUTER (off-diagonal GEMMs), DIAG_* (diagonal
+ * tiles), TRSM_GEMM (products with tile inverses), TRTRI and AUX.
+ * curfpDpftriOz works in place with O(n * inner_nb) extra memory; on failure the contents of arf
+ * are undefined.
+ * ---------------------------------------------------------------------------*/
+curfpStatus_t curfpDsfrkOz(curfpHandle_t handle, curfpOperation_t transr, curfpFillMode_t uplo,
+                           curfpOperation_t trans, int n, int k, const double *alpha, const double *A,
+                           int lda, const double *beta, double *C, const curfpOzOpts_t *opts);
+
+curfpStatus_t curfpDsfr2kOz(curfpHandle_t handle, curfpOperation_t transr, curfpFillMode_t uplo,
+                            curfpOperation_t trans, int n, int k, const double *alpha, const double *A,
+                            int lda, const double *B, int ldb, const double *beta, double *C,
+                            const curfpOzOpts_t *opts);
+
+curfpStatus_t curfpDsfmmOz(curfpHandle_t handle, curfpOperation_t transr, curfpFillMode_t uplo,
+                           curfpSideMode_t side, int m, int n, const double *alpha, const double *arf,
+                           const double *B, int ldb, const double *beta, double *C, int ldc,
+                           const curfpOzOpts_t *opts);
+
+curfpStatus_t curfpDpftrsOz(curfpHandle_t handle, curfpOperation_t transr, curfpFillMode_t uplo, int n,
+                            int nrhs, const double *A, double *B, int ldb, const curfpOzOpts_t *opts);
+
+curfpStatus_t curfpDpftriOz(curfpHandle_t handle, curfpOperation_t transr, curfpFillMode_t uplo, int n,
+                            double *arf, const curfpOzOpts_t *opts);
 
 /* ---------------------------------------------------------------------------
  * curfpDpftrs — Triangular solve using RFP Cholesky factor (double precision)

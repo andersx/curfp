@@ -10,6 +10,7 @@
 
 #include <pybind11/pybind11.h>
 #include <curfp.h>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -29,7 +30,10 @@ static void check_status(curfpStatus_t s)
  * =========================================================================*/
 class Handle {
     curfpHandle_t h_ = nullptr;
+    std::mutex    mutex_;
 public:
+    std::mutex &mutex() { return mutex_; }
+
     Handle()  { check_status(curfpCreate(&h_)); }
     ~Handle() { if (h_) curfpDestroy(h_); }
 
@@ -40,8 +44,35 @@ public:
         check_status(curfpSetStream(h_, reinterpret_cast<cudaStream_t>(ptr)));
     }
 
+    void set_oz_mantissa_bits(int bits) { check_status(curfpOzSetMantissaBits(h_, bits)); }
+    int  get_oz_mantissa_bits() { int b = 0; check_status(curfpOzGetMantissaBits(h_, &b)); return b; }
+    void release_oz_cache() { check_status(curfpOzReleaseCache(h_)); }
+    size_t oz_cache_size() { size_t b = 0; check_status(curfpOzGetCacheSize(h_, &b)); return b; }
+    int  cublas_version() { int v = 0; check_status(curfpGetCublasVersion(h_, &v)); return v; }
+
     curfpHandle_t get() const { return h_; }
 };
+
+/* Binding that lets other Python threads run while the library works. cuBLAS and cuSOLVER handles
+ * must not be used by two threads at once, so calls on the same Handle take turns. */
+template <class R, class... Args>
+static auto locked(R (*f)(Handle &, Args...))
+{
+    return [f](Handle &handle, Args... args) -> R {
+        py::gil_scoped_release      nogil;
+        std::lock_guard<std::mutex> lock(handle.mutex());
+        return f(handle, args...);
+    };
+}
+template <class R, class... Args>
+static auto locked(R (Handle::*f)(Args...))
+{
+    return [f](Handle &handle, Args... args) -> R {
+        py::gil_scoped_release      nogil;
+        std::lock_guard<std::mutex> lock(handle.mutex());
+        return (handle.*f)(args...);
+    };
+}
 
 /* =========================================================================
  * ssfrk: symmetric rank-k update in RFP format
@@ -669,6 +700,70 @@ void dsfmm(Handle  &handle,
 /* =========================================================================
  * Module
  * =========================================================================*/
+/* =========================================================================
+ * FP64-emulated (Ozaki) routines. Trailing arguments of each: mantissa_bits (-1 = handle setting,
+ * 0 = automatic, > 0 fixed), workspace_bytes, mem_budget_bytes (0 = automatic).
+ * =========================================================================*/
+static curfpOzOpts_t oz_opts(int bits, size_t ws, size_t budget, int min_rhs = -1)
+{
+    curfpOzOpts_t o;
+    curfpOzOptsDefault(&o);
+    o.mantissa_bits    = bits;
+    o.workspace_bytes  = ws;
+    o.mem_budget_bytes = budget;
+    o.min_rhs          = min_rhs;
+    return o;
+}
+static void check_oz(curfpStatus_t s, const char *name)
+{
+    if (s == CURFP_STATUS_ALLOC_FAILED)
+        throw std::runtime_error(std::string(name) + ": not enough free GPU memory for the emulation workspace");
+    if (s != CURFP_STATUS_SUCCESS)
+        throw std::runtime_error(std::string(name) + ": curfp error: status=" + std::to_string((int)s));
+}
+static double *dptr(int64_t p) { return reinterpret_cast<double *>(p); }
+
+void dsfrk_oz(Handle &handle, int transr, int uplo, int trans, int n, int k, double alpha, int64_t A_ptr, int lda,
+              double beta, int64_t C_ptr, int bits, size_t ws, size_t budget)
+{
+    curfpOzOpts_t o = oz_opts(bits, ws, budget);
+    check_oz(curfpDsfrkOz(handle.get(), (curfpOperation_t)transr, (curfpFillMode_t)uplo, (curfpOperation_t)trans, n, k,
+                          &alpha, dptr(A_ptr), lda, &beta, dptr(C_ptr), &o), "dsfrk_oz");
+}
+void dsfr2k_oz(Handle &handle, int transr, int uplo, int trans, int n, int k, double alpha, int64_t A_ptr, int lda,
+               int64_t B_ptr, int ldb, double beta, int64_t C_ptr, int bits, size_t ws, size_t budget)
+{
+    curfpOzOpts_t o = oz_opts(bits, ws, budget);
+    check_oz(curfpDsfr2kOz(handle.get(), (curfpOperation_t)transr, (curfpFillMode_t)uplo, (curfpOperation_t)trans, n, k,
+                           &alpha, dptr(A_ptr), lda, dptr(B_ptr), ldb, &beta, dptr(C_ptr), &o), "dsfr2k_oz");
+}
+void dsfmm_oz(Handle &handle, int transr, int uplo, int side, int m, int n, double alpha, int64_t arf_ptr, int64_t B_ptr,
+              int ldb, double beta, int64_t C_ptr, int ldc, int min_rhs, int bits, size_t ws, size_t budget)
+{
+    curfpOzOpts_t o = oz_opts(bits, ws, budget, min_rhs);
+    check_oz(curfpDsfmmOz(handle.get(), (curfpOperation_t)transr, (curfpFillMode_t)uplo, (curfpSideMode_t)side, m, n,
+                          &alpha, dptr(arf_ptr), dptr(B_ptr), ldb, &beta, dptr(C_ptr), ldc, &o), "dsfmm_oz");
+}
+int dpftrf_oz(Handle &handle, int transr, int uplo, int n, int64_t A_ptr, int bits, size_t ws, size_t budget)
+{
+    curfpOzOpts_t o = oz_opts(bits, ws, budget);
+    int info = 0;
+    check_oz(curfpDpftrfOz(handle.get(), (curfpOperation_t)transr, (curfpFillMode_t)uplo, n, dptr(A_ptr), &info, &o), "dpftrf_oz");
+    return info;
+}
+void dpftrs_oz(Handle &handle, int transr, int uplo, int n, int nrhs, int64_t A_ptr, int64_t B_ptr, int ldb, int min_rhs,
+               int bits, size_t ws, size_t budget)
+{
+    curfpOzOpts_t o = oz_opts(bits, ws, budget, min_rhs);
+    check_oz(curfpDpftrsOz(handle.get(), (curfpOperation_t)transr, (curfpFillMode_t)uplo, n, nrhs, dptr(A_ptr), dptr(B_ptr),
+                           ldb, &o), "dpftrs_oz");
+}
+void dpftri_oz(Handle &handle, int transr, int uplo, int n, int64_t A_ptr, int bits, size_t ws, size_t budget)
+{
+    curfpOzOpts_t o = oz_opts(bits, ws, budget);
+    check_oz(curfpDpftriOz(handle.get(), (curfpOperation_t)transr, (curfpFillMode_t)uplo, n, dptr(A_ptr), &o), "dpftri_oz");
+}
+
 PYBIND11_MODULE(_curfp_C, m)
 {
     m.doc() = "curfp: CUDA RFP format matrix operations";
@@ -677,23 +772,32 @@ PYBIND11_MODULE(_curfp_C, m)
         .def(py::init<>())
         .def("__enter__", &Handle::enter, py::return_value_policy::reference)
         .def("__exit__",  &Handle::exit)
-        .def("set_stream_ptr", &Handle::set_stream_ptr,
+        .def("set_stream_ptr", locked(&Handle::set_stream_ptr),
              py::arg("ptr"),
-             "Set CUDA stream from raw integer (stream.cuda_stream).");
+             "Set CUDA stream from raw integer (stream.cuda_stream).")
+        .def("set_oz_mantissa_bits", locked(&Handle::set_oz_mantissa_bits), py::arg("bits"),
+             "Default precision of the *_oz routines: 0 = automatic, > 0 = fixed mantissa bits.")
+        .def("get_oz_mantissa_bits", locked(&Handle::get_oz_mantissa_bits))
+        .def("oz_cache_size", locked(&Handle::oz_cache_size),
+             "Bytes of GPU memory kept by the *_oz routines between calls.")
+        .def("release_oz_cache", locked(&Handle::release_oz_cache),
+             "Free the workspace and scratch memory kept by the *_oz routines.")
+        .def("cublas_version", locked(&Handle::cublas_version),
+             "Version of the loaded cuBLAS library, e.g. 131000 for 13.10.0.");
 
-    m.def("ssfrk",  &ssfrk,
+    m.def("ssfrk",  locked(&ssfrk),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"), py::arg("trans"),
           py::arg("n"),      py::arg("k"),
           py::arg("alpha"),  py::arg("A_ptr"), py::arg("lda"),
           py::arg("beta"),   py::arg("C_ptr"));
 
-    m.def("spftrf", &spftrf,
+    m.def("spftrf", locked(&spftrf),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),      py::arg("A_ptr"));
 
-    m.def("ssfmv", &ssfmv,
+    m.def("ssfmv", locked(&ssfmv),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),
@@ -701,53 +805,53 @@ PYBIND11_MODULE(_curfp_C, m)
           py::arg("x_ptr"),  py::arg("incx"),
           py::arg("beta"),   py::arg("y_ptr"), py::arg("incy"));
 
-    m.def("spftri", &spftri,
+    m.def("spftri", locked(&spftri),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),      py::arg("arf_ptr"));
 
-    m.def("spftrs", &spftrs,
+    m.def("spftrs", locked(&spftrs),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),      py::arg("nrhs"),
           py::arg("A_ptr"),  py::arg("B_ptr"), py::arg("ldb"));
 
-    m.def("strttf", &strttf,
+    m.def("strttf", locked(&strttf),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),
           py::arg("A_ptr"),  py::arg("lda"),
           py::arg("arf_ptr"));
 
-    m.def("stfttr", &stfttr,
+    m.def("stfttr", locked(&stfttr),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),
           py::arg("arf_ptr"),
           py::arg("A_ptr"),  py::arg("lda"));
 
-    m.def("slansf", &slansf,
+    m.def("slansf", locked(&slansf),
           py::arg("handle"),
           py::arg("norm"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),
           py::arg("arf_ptr"));
 
-    m.def("spfcon", &spfcon,
+    m.def("spfcon", locked(&spfcon),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),
           py::arg("arf_ptr"),
           py::arg("anorm"));
 
-    m.def("ssfr", &ssfr,
+    m.def("ssfr", locked(&ssfr),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),
           py::arg("alpha"),  py::arg("x_ptr"), py::arg("incx"),
           py::arg("arf_ptr"));
 
-    m.def("ssfr2", &ssfr2,
+    m.def("ssfr2", locked(&ssfr2),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),
@@ -756,7 +860,7 @@ PYBIND11_MODULE(_curfp_C, m)
           py::arg("y_ptr"),  py::arg("incy"),
           py::arg("arf_ptr"));
 
-    m.def("ssfr2k", &ssfr2k,
+    m.def("ssfr2k", locked(&ssfr2k),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"), py::arg("trans"),
           py::arg("n"),      py::arg("k"),
@@ -765,7 +869,7 @@ PYBIND11_MODULE(_curfp_C, m)
           py::arg("B_ptr"),  py::arg("ldb"),
           py::arg("beta"),   py::arg("C_ptr"));
 
-    m.def("ssfmm", &ssfmm,
+    m.def("ssfmm", locked(&ssfmm),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"), py::arg("side"),
           py::arg("m"),      py::arg("n"),
@@ -774,25 +878,25 @@ PYBIND11_MODULE(_curfp_C, m)
           py::arg("beta"),   py::arg("C_ptr"), py::arg("ldc"));
 
     /* Double-precision bindings */
-    m.def("dsfrk",  &dsfrk,
+    m.def("dsfrk",  locked(&dsfrk),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"), py::arg("trans"),
           py::arg("n"),      py::arg("k"),
           py::arg("alpha"),  py::arg("A_ptr"), py::arg("lda"),
           py::arg("beta"),   py::arg("C_ptr"));
 
-    m.def("dpftrf", &dpftrf,
+    m.def("dpftrf", locked(&dpftrf),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),      py::arg("A_ptr"));
 
-    m.def("dpftrs", &dpftrs,
+    m.def("dpftrs", locked(&dpftrs),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),      py::arg("nrhs"),
           py::arg("A_ptr"),  py::arg("B_ptr"), py::arg("ldb"));
 
-    m.def("dsfmv", &dsfmv,
+    m.def("dsfmv", locked(&dsfmv),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),
@@ -800,47 +904,47 @@ PYBIND11_MODULE(_curfp_C, m)
           py::arg("x_ptr"),  py::arg("incx"),
           py::arg("beta"),   py::arg("y_ptr"), py::arg("incy"));
 
-    m.def("dpftri", &dpftri,
+    m.def("dpftri", locked(&dpftri),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),      py::arg("arf_ptr"));
 
-    m.def("dstrttf", &dstrttf,
+    m.def("dstrttf", locked(&dstrttf),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),
           py::arg("A_ptr"),  py::arg("lda"),
           py::arg("arf_ptr"));
 
-    m.def("dstfttr", &dstfttr,
+    m.def("dstfttr", locked(&dstfttr),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),
           py::arg("arf_ptr"),
           py::arg("A_ptr"),  py::arg("lda"));
 
-    m.def("dlansf", &dlansf,
+    m.def("dlansf", locked(&dlansf),
           py::arg("handle"),
           py::arg("norm"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),
           py::arg("arf_ptr"));
 
-    m.def("dpfcon", &dpfcon,
+    m.def("dpfcon", locked(&dpfcon),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),
           py::arg("arf_ptr"),
           py::arg("anorm"));
 
-    m.def("dsfr", &dsfr,
+    m.def("dsfr", locked(&dsfr),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),
           py::arg("alpha"),  py::arg("x_ptr"), py::arg("incx"),
           py::arg("arf_ptr"));
 
-    m.def("dsfr2", &dsfr2,
+    m.def("dsfr2", locked(&dsfr2),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"),
           py::arg("n"),
@@ -849,7 +953,7 @@ PYBIND11_MODULE(_curfp_C, m)
           py::arg("y_ptr"),  py::arg("incy"),
           py::arg("arf_ptr"));
 
-    m.def("dsfr2k", &dsfr2k,
+    m.def("dsfr2k", locked(&dsfr2k),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"), py::arg("trans"),
           py::arg("n"),      py::arg("k"),
@@ -858,13 +962,39 @@ PYBIND11_MODULE(_curfp_C, m)
           py::arg("B_ptr"),  py::arg("ldb"),
           py::arg("beta"),   py::arg("C_ptr"));
 
-    m.def("dsfmm", &dsfmm,
+    m.def("dsfmm", locked(&dsfmm),
           py::arg("handle"),
           py::arg("transr"), py::arg("uplo"), py::arg("side"),
           py::arg("m"),      py::arg("n"),
           py::arg("alpha"),  py::arg("arf_ptr"),
           py::arg("B_ptr"),  py::arg("ldb"),
           py::arg("beta"),   py::arg("C_ptr"), py::arg("ldc"));
+
+    /* FP64-emulated (Ozaki) routines */
+    m.def("dsfrk_oz", locked(&dsfrk_oz),
+          py::arg("handle"), py::arg("transr"), py::arg("uplo"), py::arg("trans"), py::arg("n"), py::arg("k"),
+          py::arg("alpha"), py::arg("A_ptr"), py::arg("lda"), py::arg("beta"), py::arg("C_ptr"),
+          py::arg("mantissa_bits"), py::arg("workspace_bytes"), py::arg("mem_budget_bytes"));
+    m.def("dsfr2k_oz", locked(&dsfr2k_oz),
+          py::arg("handle"), py::arg("transr"), py::arg("uplo"), py::arg("trans"), py::arg("n"), py::arg("k"),
+          py::arg("alpha"), py::arg("A_ptr"), py::arg("lda"), py::arg("B_ptr"), py::arg("ldb"),
+          py::arg("beta"), py::arg("C_ptr"), py::arg("mantissa_bits"), py::arg("workspace_bytes"),
+          py::arg("mem_budget_bytes"));
+    m.def("dsfmm_oz", locked(&dsfmm_oz),
+          py::arg("handle"), py::arg("transr"), py::arg("uplo"), py::arg("side"), py::arg("m"), py::arg("n"),
+          py::arg("alpha"), py::arg("arf_ptr"), py::arg("B_ptr"), py::arg("ldb"), py::arg("beta"),
+          py::arg("C_ptr"), py::arg("ldc"), py::arg("min_rhs"), py::arg("mantissa_bits"),
+          py::arg("workspace_bytes"), py::arg("mem_budget_bytes"));
+    m.def("dpftrf_oz", locked(&dpftrf_oz),
+          py::arg("handle"), py::arg("transr"), py::arg("uplo"), py::arg("n"), py::arg("A_ptr"),
+          py::arg("mantissa_bits"), py::arg("workspace_bytes"), py::arg("mem_budget_bytes"));
+    m.def("dpftrs_oz", locked(&dpftrs_oz),
+          py::arg("handle"), py::arg("transr"), py::arg("uplo"), py::arg("n"), py::arg("nrhs"),
+          py::arg("A_ptr"), py::arg("B_ptr"), py::arg("ldb"), py::arg("min_rhs"), py::arg("mantissa_bits"),
+          py::arg("workspace_bytes"), py::arg("mem_budget_bytes"));
+    m.def("dpftri_oz", locked(&dpftri_oz),
+          py::arg("handle"), py::arg("transr"), py::arg("uplo"), py::arg("n"), py::arg("A_ptr"),
+          py::arg("mantissa_bits"), py::arg("workspace_bytes"), py::arg("mem_budget_bytes"));
 
     m.attr("OP_N")        = static_cast<int>(CURFP_OP_N);
     m.attr("OP_T")        = static_cast<int>(CURFP_OP_T);

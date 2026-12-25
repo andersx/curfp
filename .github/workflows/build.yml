@@ -1,0 +1,42 @@
+# Build only: GitHub's runners have no GPU, so the tests have to be run by hand
+# (run_oz_tests.sh, ctest and pytest).
+name: build
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CUDACXX: /usr/local/cuda-13.5/bin/nvcc
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install the CUDA compiler and libraries
+        run: |
+          curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-13-5 libcublas-dev-13-5 \
+            libcusolver-dev-13-5 libcusparse-13-5 libnvjitlink-13-5 libcurand-dev-13-5
+      - name: Build the C library and tests
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j4
+      - name: Build and install the Python package
+        run: |
+          pip install --no-deps .
+          python -m compileall -q curfp python_tests examples

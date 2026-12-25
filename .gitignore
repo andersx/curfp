@@ -189,6 +189,7 @@ cython_debug/
 # .vscode/
 
 # CMake
+build-*/
 .cmake/
 .ninja_deps
 .ninja_log
