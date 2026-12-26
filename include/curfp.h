@@ -180,7 +180,9 @@ curfpStatus_t curfpSsfmv(
  * curfpSpftri — Compute inverse of SPD matrix from RFP Cholesky factor (s.p.)
  *
  * Given the RFP Cholesky factor produced by curfpSpftrf, overwrites ARF with
- * A^{-1} in the same RFP storage (same transr/uplo convention).
+ * A^{-1} in the same RFP storage (same transr/uplo convention). Works in place, with only a small
+ * workspace. Returns CURFP_STATUS_EXECUTION_FAILED, and leaves arf as it was, if the factor has a zero on
+ * its diagonal; after any other failure the contents of arf are undefined.
  * ---------------------------------------------------------------------------*/
 curfpStatus_t curfpSpftri(
     curfpHandle_t    handle,
@@ -606,7 +608,7 @@ curfpStatus_t curfpDsfmv(
 );
 
 /* ---------------------------------------------------------------------------
- * curfpDpftri — Compute inverse of SPD matrix from RFP Cholesky factor (d.p.)
+ * curfpDpftri — Compute inverse of SPD matrix from RFP Cholesky factor (d.p.), see curfpSpftri
  * ---------------------------------------------------------------------------*/
 curfpStatus_t curfpDpftri(
     curfpHandle_t    handle,
