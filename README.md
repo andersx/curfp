@@ -324,7 +324,7 @@ consistent with the row-major convention used throughout the library.
 
 Compute `A^{-1}` in-place from the RFP Cholesky factor produced by `spftrf`.
 After this call `C` holds the inverse of the original SPD matrix in the same RFP
-storage convention.
+storage convention. It works in place and needs only a small workspace.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -543,7 +543,7 @@ of the update or multiply operations.
 | `ssfmv` | 2× `Ssymv` + 2× `Sgemv` |
 | `spftrf` | `cusolverDnSpotrf` × 2 + `Strsm` + `Ssyrk` |
 | `spftrs` | 4× `Strsm` + 2× `Sgemm` |
-| `spftri` | `cusolverDnSpotri` × 2 + `Ssymm` + `Ssyrk` |
+| `spftri` | `Strsm`, `Ssyrk` and `cusolverDnSpotri`, recursively and in place |
 | `slansf` | `Isamax` (max) / 2D block-reduction kernels (1-norm) / `Snrm2` (Frobenius) |
 | `strttf` / `stfttr` | Custom 2D CUDA kernel (one thread per element, O(1) index formula) |
 

@@ -31,7 +31,7 @@ add_library(curfp SHARED
     src/curfp_spftrf.cpp
     src/curfp_potrf_info.cu
     src/curfp_spftrs.cpp
-    src/curfp_spftri.cu
+    src/curfp_pftri.cu
     src/curfp_ssfmv.cpp
     src/curfp_spfcon.cu
     src/curfp_slansf.cu
@@ -50,7 +50,6 @@ add_library(curfp SHARED
     src/curfp_dsfmm_oz.cpp
     src/curfp_dpftrs_oz.cpp
     src/curfp_dpftrs.cpp
-    src/curfp_dpftri.cu
     src/curfp_dsfmv.cpp
     src/curfp_dpfcon.cu
     src/curfp_dlansf.cu
