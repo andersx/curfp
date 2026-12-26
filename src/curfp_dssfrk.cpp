@@ -121,7 +121,9 @@ curfpStatus_t curfpDsfrk(
 
     if (*alpha == 0.0 && *beta == 0.0) {
         long ntotal = (long)n * (n + 1) / 2;
-        CURFP_CHECK_CUDA(cudaMemset(C, 0, ntotal * sizeof(double)));
+        cudaStream_t stream;
+        CURFP_CHECK_CUBLAS(cublasGetStream(handle->cublas, &stream));
+        CURFP_CHECK_CUDA(cudaMemsetAsync(C, 0, ntotal * sizeof(double), stream));
         return CURFP_STATUS_SUCCESS;
     }
 
